@@ -168,10 +168,14 @@ pub(crate) unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM,
         let c = &*(lp as *const Cds);
         if c.dw == 1 && c.cb >= 964 {
             tray_msg(std::slice::from_raw_parts(c.p, c.cb as usize));
+            let fly = TRAYFLY.get();
+            if !fly.is_null() && IsWindowVisible(fly) != 0 && over_idx().is_empty() && !TRAY_DRAG_ACTIVE.get() {
+                ShowWindow(fly, SW_HIDE);
+            }
             let bar = BAR.load(Relaxed) as HWND;
             if !bar.is_null() {
                 sync_bar_size(bar);
-                InvalidateRect(bar, null(), 0);
+                invalidate_bar(bar);
             }
             return 1;
         }
@@ -245,14 +249,42 @@ pub(crate) unsafe fn tray_click(t: (HWND, u32, u32, u32), left: bool) {
     }
 }
 
-/// Indices into TAPPS of the icons kept on the bar; the rest live in the chevron flyout.
-pub(crate) fn bar_idx() -> Vec<usize> {
-    let shown = SHOWN.with_borrow(|s| s.clone());
-    TAPPS.with_borrow(|t| t.iter().enumerate().filter(|(_, x)| !x.hidden && shown.as_ref().is_some_and(|s| s.contains(&x.key))).map(|(i, _)| i).collect())
+thread_local! {
+    pub(crate) static TRAY_DRAG_ACTIVE: Cell<bool> = const { Cell::new(false) };
 }
-/// Bar slots of the tray: the chevron plus the icons kept on the bar.
+
+fn bar_idx_from(entries: &[(&str, bool)], shown: &[String]) -> Vec<usize> {
+    let mut out = Vec::new();
+    for key in shown {
+        for (i, &(k, hidden)) in entries.iter().enumerate() {
+            if !hidden && k == key && !out.contains(&i) {
+                out.push(i);
+            }
+        }
+    }
+    out
+}
+
+/// Indices into TAPPS of the icons kept on the bar, preserving user drag order in SHOWN.
+pub(crate) fn bar_idx() -> Vec<usize> {
+    let shown = SHOWN.with_borrow(|s| s.clone()).unwrap_or_default();
+    if shown.is_empty() {
+        return Vec::new();
+    }
+    TAPPS.with_borrow(|t| {
+        let entries: Vec<(&str, bool)> = t.iter().map(|x| (x.key.as_str(), x.hidden)).collect();
+        bar_idx_from(&entries, &shown)
+    })
+}
+
+/// Whether the overflow chevron should be visible on the bar (hidden automatically when there are no hidden icons).
+pub(crate) fn has_chevron() -> bool {
+    !over_idx().is_empty() || TRAY_DRAG_ACTIVE.get()
+}
+
+/// Bar slots of the tray: optional overflow chevron plus the icons kept on the bar.
 pub(crate) fn tray_count() -> usize {
-    bar_idx().len() + 1
+    bar_idx().len() + usize::from(has_chevron())
 }
 
 /// Indices into TAPPS of the icons only the flyout shows (everything not kept on the bar).
@@ -261,15 +293,48 @@ pub(crate) fn over_idx() -> Vec<usize> {
     TAPPS.with_borrow(|t| (0..t.len()).filter(|i| !t[*i].hidden && !bar.contains(i)).collect())
 }
 
-pub(crate) fn toggle_shown(key: &str) {
-    let mut cur = SHOWN.with_borrow(|s| s.clone()).unwrap_or_else(|| TAPPS.with_borrow(|t| bar_idx().into_iter().map(|i| t[i].key.clone()).collect()));
-    match cur.iter().position(|k| k == key) {
-        Some(p) => drop(cur.remove(p)),
-        None => cur.push(key.to_string()),
-    }
+fn write_shown(cur: Vec<String>) {
     let _ = std::fs::write(appdata_file("topbar-tray.txt"), cur.join("\n"));
     SHOWN.set(Some(cur));
-    unsafe { sync_bar_size(BAR.load(Relaxed) as HWND) };
+    unsafe {
+        let bar = BAR.load(Relaxed) as HWND;
+        sync_bar_size(bar);
+        if !bar.is_null() {
+            invalidate_bar(bar);
+        }
+    }
+}
+
+pub(crate) fn set_shown(key: &str, show: bool) {
+    let mut cur = SHOWN.with_borrow(|s| s.clone()).unwrap_or_default();
+    if show {
+        if !cur.iter().any(|k| k == key) {
+            cur.push(key.to_string());
+            write_shown(cur);
+        }
+    } else if let Some(p) = cur.iter().position(|k| k == key) {
+        cur.remove(p);
+        write_shown(cur);
+    }
+}
+
+pub(crate) fn reorder_shown(from: &str, to: &str) -> bool {
+    if from == to {
+        return false;
+    }
+    let mut cur = SHOWN.with_borrow(|s| s.clone()).unwrap_or_default();
+    let (Some(a), Some(b)) = (cur.iter().position(|k| k == from), cur.iter().position(|k| k == to)) else {
+        return false;
+    };
+    let item = cur.remove(a);
+    cur.insert(b, item);
+    write_shown(cur);
+    true
+}
+
+pub(crate) fn toggle_shown(key: &str) {
+    let shown_now = SHOWN.with_borrow(|s| s.as_ref().is_some_and(|v| v.iter().any(|k| k == key)));
+    set_shown(key, !shown_now);
 }
 
 #[cfg(test)]
@@ -306,6 +371,13 @@ mod tests {
         assert_eq!(find_tray_slot(&items, 100, 0, [0; 16], false), Some(0));
         // Unknown GUID + already GUID-tagged entry does not hijack it
         assert_eq!(find_tray_slot(&items, 100, 0, [9u8; 16], true), None);
+    }
+
+    #[test]
+    fn bar_idx_follows_user_order_and_skips_hidden() {
+        let entries = [("a.exe", false), ("b.exe", true), ("c.exe", false), ("d.exe", false)];
+        let shown = vec!["d.exe".to_string(), "b.exe".to_string(), "a.exe".to_string()];
+        assert_eq!(bar_idx_from(&entries, &shown), vec![3, 0]);
     }
 }
 

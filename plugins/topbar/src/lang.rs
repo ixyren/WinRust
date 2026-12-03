@@ -56,7 +56,7 @@ pub(crate) unsafe fn next_lang(bar: HWND, back: bool) {
     let next = l[match (i, back) { (Some(i), false) => (i + 1) % n, (Some(i), true) => (i + n - 1) % n, (None, _) => 0 }];
     if own {
         ActivateKeyboardLayout(next, 0);
-        InvalidateRect(bar, null(), 0);
+        invalidate_bar(bar);
     } else {
         set_lang(bar, next);
     }

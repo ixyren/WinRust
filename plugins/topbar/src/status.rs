@@ -47,7 +47,24 @@ pub(crate) unsafe fn toggle_mute() {
 }
 
 thread_local! {
-    static WLAN: Cell<usize> = const { Cell::new(0) }; // WLAN client handle, opened once (opening it talks to wlansvc every time)
+    static WLAN: Cell<usize> = const { Cell::new(0) }; // WLAN client handle on the Wi-Fi polling thread
+}
+
+pub(crate) static WIFI_Q: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+pub(crate) static INET_ON: AtomicBool = AtomicBool::new(true);
+
+/// Polls Wi-Fi signal strength & connectivity on a background thread so slow WLAN driver calls never stall the bar UI.
+pub(crate) fn wifi_loop() {
+    unsafe {
+        loop {
+            read_wifi();
+            let bar = BAR.load(Relaxed) as HWND;
+            if !bar.is_null() {
+                invalidate_bar(bar);
+            }
+            thread::sleep(std::time::Duration::from_secs(3));
+        }
+    }
 }
 
 pub(crate) unsafe fn read_wifi() {
@@ -84,15 +101,18 @@ pub(crate) unsafe fn read_wifi() {
             WlanFreeMemory(list as *const _);
         }
     }
-    WIFI.set(q);
+    WIFI_Q.store(q, Relaxed);
     // Windows' own verdict (the same one its tray icon shows): a connection without internet is not "online"
     use windows_sys::Win32::{NetworkManagement::IpHelper::GetNetworkConnectivityHint, Networking::WinSock::{NL_NETWORK_CONNECTIVITY_HINT, NetworkConnectivityLevelHintConstrainedInternetAccess, NetworkConnectivityLevelHintInternetAccess}};
     let mut hint: NL_NETWORK_CONNECTIVITY_HINT = zeroed();
     // a failed call (old Windows) counts as online: never show "no internet" on a guess
-    INET.set(GetNetworkConnectivityHint(&mut hint) != 0 || {
-        let lvl = hint.ConnectivityLevel;
-        lvl == NetworkConnectivityLevelHintInternetAccess || lvl == NetworkConnectivityLevelHintConstrainedInternetAccess
-    });
+    INET_ON.store(
+        GetNetworkConnectivityHint(&mut hint) != 0 || {
+            let lvl = hint.ConnectivityLevel;
+            lvl == NetworkConnectivityLevelHintInternetAccess || lvl == NetworkConnectivityLevelHintConstrainedInternetAccess
+        },
+        Relaxed,
+    );
 }
 
 /// What the network icon shows.
@@ -105,7 +125,7 @@ pub(crate) enum Link {
 }
 
 pub(crate) fn net() -> Link {
-    match (WIFI.get(), INET.get()) {
+    match (WIFI_Q.load(Relaxed), INET_ON.load(Relaxed)) {
         (q, true) if q >= 0 => Link::Wifi(q),
         (q, false) if q >= 0 => Link::NoInternet(q),
         (_, true) => Link::Cable,

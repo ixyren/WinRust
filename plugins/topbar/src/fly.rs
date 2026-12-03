@@ -1301,9 +1301,9 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
             slide(a, x, rect);
         }
         Act::WifiMore => toggle(Kind::Wifi),
-        Act::WifiSwitch => wifi_radio(WIFI.get() < 0 && NETS.with_borrow(|n| n.is_empty())),
+        Act::WifiSwitch => wifi_radio(WIFI_Q.load(Relaxed) < 0 && NETS.with_borrow(|n| n.is_empty())),
         Act::Tile(i) => match i {
-            0 => wifi_radio(WIFI.get() < 0),
+            0 => wifi_radio(WIFI_Q.load(Relaxed) < 0),
             5 => {
                 close();
                 keys(&[VK_LWIN, VK_CONTROL, b'L' as u16]); // live captions
@@ -1520,7 +1520,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
     match k {
         Kind::Quick => {
             let rs = rects(k);
-            let q = WIFI.get();
+            let q = WIFI_Q.load(Relaxed);
             let ssid = NETS.with_borrow(|n| n.iter().find(|n| n.connected).map(|n| n.ssid.clone()));
             let wsub = match (q >= 0, ssid) {
                 (true, Some(s)) => s,
@@ -1705,7 +1705,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
             }
         }
         Kind::Wifi => {
-            let on = NETS.with_borrow(|n| !n.is_empty()) || WIFI.get() >= 0;
+            let on = NETS.with_borrow(|n| !n.is_empty()) || WIFI_Q.load(Relaxed) >= 0;
             let state = net();
             // header: the title, and a status line only when it says something the list does not
             let note = NOTE.with_borrow(|n| n.clone());

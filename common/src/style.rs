@@ -134,18 +134,55 @@ static LEFT_AT: AtomicU64 = AtomicU64::new(0);
 /// Start and the pinned apps sit at the bar's left end, like Windows 10 (off unless the file says 1). Re-read once a second.
 pub fn align_left() -> bool {
     if now_ms().saturating_sub(LEFT_AT.load(Relaxed)) > 1000 {
-        LEFT.store(left_file().and_then(|f| std::fs::read_to_string(f).ok()).is_some_and(|s| s.trim() == "1") as u8, Relaxed);
+        let on = align_file()
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .map(|v| v == 1)
+            .unwrap_or_else(|| left_file().and_then(|f| std::fs::read_to_string(f).ok()).is_some_and(|s| s.trim() == "1"));
+        LEFT.store(on as u8, Relaxed);
         LEFT_AT.store(now_ms(), Relaxed);
     }
     LEFT.load(Relaxed) == 1
 }
 
 pub fn set_align_left(on: bool) {
-    LEFT.store(on as u8, Relaxed);
+    set_buttons_align(if on { 1 } else { 0 });
+}
+
+fn align_file() -> Option<PathBuf> {
+    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("bar-align.txt"))
+}
+
+static ALIGN: AtomicU8 = AtomicU8::new(0);
+static ALIGN_AT: AtomicU64 = AtomicU64::new(0);
+
+/// App-button alignment: 0 centered on screen, 1 left, 2 centered in free space, 3 right.
+pub fn buttons_align() -> u8 {
+    if now_ms().saturating_sub(ALIGN_AT.load(Relaxed)) > 1000 {
+        let v = align_file()
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .filter(|v| *v <= 3)
+            .unwrap_or_else(|| if left_file().and_then(|f| std::fs::read_to_string(f).ok()).is_some_and(|s| s.trim() == "1") { 1 } else { 0 });
+        ALIGN.store(v, Relaxed);
+        ALIGN_AT.store(now_ms(), Relaxed);
+    }
+    ALIGN.load(Relaxed)
+}
+
+pub fn set_buttons_align(v: u8) {
+    let v = v.min(3);
+    ALIGN.store(v, Relaxed);
+    ALIGN_AT.store(now_ms(), Relaxed);
+    LEFT.store((v == 1) as u8, Relaxed);
     LEFT_AT.store(now_ms(), Relaxed);
+    if let Some(f) = align_file() {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let _ = std::fs::write(f, v.to_string());
+    }
     if let Some(f) = left_file() {
         let _ = std::fs::create_dir_all(f.parent().unwrap());
-        let _ = std::fs::write(f, if on { "1" } else { "0" });
+        let _ = std::fs::write(f, if v == 1 { "1" } else { "0" });
     }
 }
 
@@ -478,16 +515,21 @@ pub fn reset_all() {
     set_side(Side::Bottom);
     set_bar_shape(BarShape::Auto);
     set_corner_radius(255);
+    set_border_width(1);
+    set_bar_margin(255);
     set_bar_size(1);
+    set_bar_height_px(0);
     set_icon_size(60);
     set_autohide(false);
-    set_align_left(false);
+    set_buttons_align(0);
+    set_bar_align(0);
     set_start_left(false);
     set_alttab_per_monitor(false);
     set_hover_anim(255);
     set_open_anim(true);
     set_bar_anim_on(true);
     set_fly_anim_on(true);
+    set_hide_delay_ms(350);
     Theme { name: String::new(), style: Style::Normal, colors: [u32::MAX; 7], opacity: 100 }.apply();
 }
 
@@ -664,11 +706,12 @@ mod tests {
 
     #[test]
     fn icon_size_accepts_menu_choices_only() {
-        for v in [40, 50, 60, 70, 80, 90, 100, 115, 130] {
+        for v in (35..=150).step_by(5) {
             assert_eq!(valid_icon_size(v), Some(v));
         }
-        assert_eq!(valid_icon_size(55), None);
+        assert_eq!(valid_icon_size(53), None);
         assert_eq!(valid_icon_size(0), None);
+        assert_eq!(valid_icon_size(160), None);
     }
 
     #[test]
@@ -677,10 +720,15 @@ mod tests {
             assert_eq!(BarShape::parse(sh.name()), sh);
         }
         assert_eq!(BarShape::parse("unknown"), BarShape::Auto);
-        for r in [0, 6, 14, 99, 255] {
+        for r in [0, 6, 12, 14, 24, 32, 99, 255] {
             assert_eq!(valid_corner_radius(r), Some(r));
         }
         assert_eq!(valid_corner_radius(42), None);
+        assert_eq!(valid_bar_height_px(0), Some(0));
+        assert_eq!(valid_bar_height_px(44), Some(44));
+        assert_eq!(valid_bar_height_px(18), None);
+        assert_eq!(valid_hide_delay(350), Some(350));
+        assert_eq!(valid_hide_delay(500), None);
     }
 }
 
@@ -719,7 +767,7 @@ static ICON_SIZE: AtomicU8 = AtomicU8::new(60);
 static ICON_SIZE_AT: AtomicU64 = AtomicU64::new(0);
 
 fn valid_icon_size(v: u8) -> Option<u8> {
-    matches!(v, 40 | 50 | 60 | 70 | 80 | 90 | 100 | 115 | 130).then_some(v)
+    (35..=150).contains(&v).then_some(v).filter(|v| v % 5 == 0)
 }
 
 /// Icon size as a percentage of the original, 60 by default. Re-read once a second.
@@ -850,10 +898,10 @@ static RADIUS: AtomicU8 = AtomicU8::new(255);
 static RADIUS_AT: AtomicU64 = AtomicU64::new(0);
 
 fn valid_corner_radius(v: u8) -> Option<u8> {
-    matches!(v, 0 | 6 | 14 | 99 | 255).then_some(v)
+    (v <= 32 || v == 99 || v == 255).then_some(v)
 }
 
-/// Bar corner preset: 255 = Auto (from style/shape), 0 = square, 6 = subtle, 14 = rounded, 99 = pill.
+/// Bar corner preset: 255 = Auto (from style/shape), 0..=32 = exact px, 99 = pill.
 pub fn corner_radius() -> u8 {
     if now_ms().saturating_sub(RADIUS_AT.load(Relaxed)) > 1000 {
         let v = radius_file().and_then(|f| std::fs::read_to_string(f).ok())
@@ -985,5 +1033,168 @@ pub fn set_fly_anim_on(on: bool) {
     if let Some(f) = fly_anim_file() {
         let _ = std::fs::create_dir_all(f.parent().unwrap());
         let _ = std::fs::write(f, if on { "1" } else { "0" });
+    }
+}
+
+fn height_px_file() -> Option<PathBuf> {
+    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("bar-height.txt"))
+}
+
+static HEIGHT_PX: AtomicU8 = AtomicU8::new(0);
+static HEIGHT_PX_AT: AtomicU64 = AtomicU64::new(0);
+
+fn valid_bar_height_px(v: u8) -> Option<u8> {
+    (v == 0 || (28..=72).contains(&v)).then_some(v)
+}
+
+/// Exact logical bar height in px (`0` = automatic from `bar_size()`, `28..=72` = custom px).
+pub fn bar_height_px() -> u8 {
+    if now_ms().saturating_sub(HEIGHT_PX_AT.load(Relaxed)) > 1000 {
+        let v = height_px_file()
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .and_then(valid_bar_height_px)
+            .unwrap_or(0);
+        HEIGHT_PX.store(v, Relaxed);
+        HEIGHT_PX_AT.store(now_ms(), Relaxed);
+    }
+    HEIGHT_PX.load(Relaxed)
+}
+
+pub fn set_bar_height_px(v: u8) {
+    let v = valid_bar_height_px(v).unwrap_or(0);
+    HEIGHT_PX.store(v, Relaxed);
+    HEIGHT_PX_AT.store(now_ms(), Relaxed);
+    if let Some(f) = height_px_file() {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let _ = std::fs::write(f, v.to_string());
+    }
+}
+
+fn border_file() -> Option<PathBuf> {
+    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("bar-border.txt"))
+}
+
+static BORDER_W: AtomicU8 = AtomicU8::new(1);
+static BORDER_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Outer curved border stroke thickness in px: `0..=3` (default `1`).
+pub fn border_width() -> u8 {
+    if now_ms().saturating_sub(BORDER_AT.load(Relaxed)) > 1000 {
+        let v = border_file()
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .filter(|v| *v <= 3)
+            .unwrap_or(1);
+        BORDER_W.store(v, Relaxed);
+        BORDER_AT.store(now_ms(), Relaxed);
+    }
+    BORDER_W.load(Relaxed)
+}
+
+pub fn set_border_width(v: u8) {
+    let v = v.min(3);
+    BORDER_W.store(v, Relaxed);
+    BORDER_AT.store(now_ms(), Relaxed);
+    if let Some(f) = border_file() {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let _ = std::fs::write(f, v.to_string());
+    }
+}
+
+fn margin_file() -> Option<PathBuf> {
+    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("bar-margin.txt"))
+}
+
+static MARGIN: AtomicU8 = AtomicU8::new(255);
+static MARGIN_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Gap from screen edge: `255` = Auto (`8` when floating, `0` when full), or exact `0..=24` px.
+pub fn bar_margin() -> u8 {
+    if now_ms().saturating_sub(MARGIN_AT.load(Relaxed)) > 1000 {
+        let v = margin_file()
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .filter(|v| *v <= 24 || *v == 255)
+            .unwrap_or(255);
+        MARGIN.store(v, Relaxed);
+        MARGIN_AT.store(now_ms(), Relaxed);
+    }
+    MARGIN.load(Relaxed)
+}
+
+pub fn set_bar_margin(v: u8) {
+    let v = if v <= 24 { v } else { 255 };
+    MARGIN.store(v, Relaxed);
+    MARGIN_AT.store(now_ms(), Relaxed);
+    if let Some(f) = margin_file() {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let _ = std::fs::write(f, v.to_string());
+    }
+}
+
+fn bar_pos_file() -> Option<PathBuf> {
+    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("bar-pos.txt"))
+}
+
+static BAR_POS: AtomicU8 = AtomicU8::new(0);
+static BAR_POS_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Horizontal alignment of a floating/compact bar on screen: `0` centered, `1` left, `2` right.
+pub fn bar_align() -> u8 {
+    if now_ms().saturating_sub(BAR_POS_AT.load(Relaxed)) > 1000 {
+        let v = bar_pos_file()
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .filter(|v| *v <= 2)
+            .unwrap_or(0);
+        BAR_POS.store(v, Relaxed);
+        BAR_POS_AT.store(now_ms(), Relaxed);
+    }
+    BAR_POS.load(Relaxed)
+}
+
+pub fn set_bar_align(v: u8) {
+    let v = v.min(2);
+    BAR_POS.store(v, Relaxed);
+    BAR_POS_AT.store(now_ms(), Relaxed);
+    if let Some(f) = bar_pos_file() {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let _ = std::fs::write(f, v.to_string());
+    }
+}
+
+fn hide_delay_file() -> Option<PathBuf> {
+    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("hide-delay.txt"))
+}
+
+static HIDE_DELAY: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(350);
+static HIDE_DELAY_AT: AtomicU64 = AtomicU64::new(0);
+
+fn valid_hide_delay(v: u16) -> Option<u16> {
+    matches!(v, 120 | 250 | 350 | 600 | 900).then_some(v)
+}
+
+/// Delay in ms before an auto-hiding or covered dock leaves after the pointer moves away.
+pub fn hide_delay_ms() -> u16 {
+    if now_ms().saturating_sub(HIDE_DELAY_AT.load(Relaxed)) > 1000 {
+        let v = hide_delay_file()
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .and_then(|s| s.trim().parse::<u16>().ok())
+            .and_then(valid_hide_delay)
+            .unwrap_or(350);
+        HIDE_DELAY.store(v, Relaxed);
+        HIDE_DELAY_AT.store(now_ms(), Relaxed);
+    }
+    HIDE_DELAY.load(Relaxed)
+}
+
+pub fn set_hide_delay_ms(v: u16) {
+    let v = valid_hide_delay(v).unwrap_or(350);
+    HIDE_DELAY.store(v, Relaxed);
+    HIDE_DELAY_AT.store(now_ms(), Relaxed);
+    if let Some(f) = hide_delay_file() {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let _ = std::fs::write(f, v.to_string());
     }
 }
