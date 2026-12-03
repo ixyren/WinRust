@@ -1129,17 +1129,50 @@ pub fn toggle_click(k: Kind) {
     toggle(k);
 }
 
+/// Target monitor bounds for a secondary bar rectangle.
+unsafe fn mon_bounds_for(bar: RECT) -> RECT {
+    let mut mi: MONITORINFO = zeroed();
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(MonitorFromRect(&bar, MONITOR_DEFAULTTONEAREST), &mut mi) != 0 {
+        mi.rcMonitor
+    } else {
+        RECT { left: bar.left, top: bar.top - 800, right: bar.right, bottom: bar.bottom + 800 }
+    }
+}
+
 /// Moves the just opened panel next to another monitor's bar (`bar`, screen coordinates).
 pub(crate) fn move_to_bar(k: Kind, bar: RECT, top: bool) {
     if !is_open(k) {
         return;
     }
-    let (w, h) = (sc(size(k).0), sc(size(k).1));
-    let x = if k == Kind::Start { (bar.left + bar.right - w) / 2 } else { bar.right - w - sc(8) };
-    let y = if top { bar.bottom + sc(8) } else { bar.top - sc(8) - h };
-    FIN.set((x, y));
-    let (dx, dy) = if i18n::style::fly_anim_on() { fly_offset(k, 0.0) } else { (0, 0) };
-    unsafe { SetWindowPos(FH.get(), null_mut(), x + dx, y + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+    unsafe {
+        let m = mon_bounds_for(bar);
+        let (w, h) = (sc(size(k).0), sc(size(k).1));
+        let desired_x = if k == Kind::Start { (bar.left + bar.right - w) / 2 } else { bar.right - w - sc(8) };
+        let x = desired_x.min(m.right - w - sc(8)).max(m.left + sc(8));
+        let desired_y = if top { bar.bottom + sc(8) } else { bar.top - sc(8) - h };
+        let y = desired_y.min(m.bottom - h - sc(8)).max(m.top + sc(8));
+        FIN.set((x, y));
+        let (dx, dy) = if i18n::style::fly_anim_on() { fly_offset(k, 0.0) } else { (0, 0) };
+        SetWindowPos(FH.get(), null_mut(), x + dx, y + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+/// Moves the active context/app menu over `anchor_x` next to another monitor's bar (`bar`, screen coordinates).
+pub(crate) fn move_menu_to_bar(bar: RECT, anchor_x: i32, top: bool) {
+    if !is_open(Kind::Menu) {
+        return;
+    }
+    unsafe {
+        let m = mon_bounds_for(bar);
+        let (w, h) = (sc(size(Kind::Menu).0), sc(size(Kind::Menu).1));
+        let x = (anchor_x - w / 2).min(m.right - w - sc(8)).max(m.left + sc(8));
+        let desired_y = if top { bar.bottom + sc(8) } else { bar.top - sc(8) - h };
+        let y = desired_y.min(m.bottom - h - sc(8)).max(m.top + sc(8));
+        FIN.set((x, y));
+        let (dx, dy) = if i18n::style::fly_anim_on() { fly_offset(Kind::Menu, 0.0) } else { (0, 0) };
+        SetWindowPos(FH.get(), null_mut(), x + dx, y + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
 }
 
 pub fn toggle(k: Kind) {

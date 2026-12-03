@@ -1138,7 +1138,23 @@ unsafe fn place(hwnd: HWND) {
         SetWindowPos(hwnd, HWND_TOPMOST, x, bar_y(), w, bar_h(), SWP_NOACTIVATE | SWP_NOZORDER);
     }
     present_bar(hwnd);
+    sync_host_rect();
     second::sync();
+}
+
+/// Moves the hidden `Shell_TrayWnd` host to the bar's screen rectangle so apps querying its rect never get `(0,0,0,0)`.
+unsafe fn sync_host_rect() {
+    let host = HOST.get();
+    if host.is_null() || IsWindow(host) == 0 {
+        return;
+    }
+    if vert() {
+        let cy = GetSystemMetrics(SM_CYSCREEN);
+        SetWindowPos(host, null_mut(), bar_x(), 0, bar_h(), cy, SWP_NOACTIVATE | SWP_NOZORDER);
+    } else {
+        let (x, w) = bar_x_w();
+        SetWindowPos(host, null_mut(), x, bar_top(), w, bar_h(), SWP_NOACTIVATE | SWP_NOZORDER);
+    }
 }
 
 /// How far from its screen edge the bar may sit after ABM_QUERYPOS (room left for other appbars). Explorer sometimes answers
@@ -1357,7 +1373,7 @@ unsafe fn lnk_target(lnk: &[u16]) -> String {
 
 /// High-resolution icon source size so hover magnification downscales sharply instead of stretching small bitmaps.
 fn icon_src_px() -> i32 {
-    (icon_px() * 3).clamp(64, 128)
+    (icon_px() * 4).clamp(96, 256)
 }
 
 /// Loads shortcut/target icon rendered cleanly at `px`.
@@ -1368,7 +1384,12 @@ unsafe fn lnk_icon_at(lnk: &[u16], target: &str, px: i32) -> HICON {
     }
     let mut icon: HICON = null_mut();
     if !target.is_empty() {
-        ExtractIconExW(wide(target).as_ptr(), 0, &mut icon, null_mut(), 1);
+        let wt = wide(target);
+        let got = windows_sys::Win32::UI::WindowsAndMessaging::PrivateExtractIconsW(wt.as_ptr(), 0, px, px, &mut icon, null_mut(), 1, 0);
+        if got == 0 || icon.is_null() {
+            icon = null_mut();
+            ExtractIconExW(wt.as_ptr(), 0, &mut icon, null_mut(), 1);
+        }
     }
     if icon.is_null() {
         let mut sfi: SHFILEINFOW = zeroed();
@@ -1389,7 +1410,7 @@ pub(crate) fn icon_px() -> i32 {
 }
 
 /// Icon of a file, shortcut (its target's icon, no arrow) or shell item ("shell:AppsFolder\<app id>") rendered by the
-/// shell at exactly `px` pixels, the way Explorer gets its icons. Null if the shell has none.
+/// shell at `px` pixels, the way Explorer gets its icons. Null if the shell has none.
 unsafe fn item_icon(path: &str, px: i32) -> HICON {
     use windows::Win32::{
         Foundation::SIZE,
@@ -1399,7 +1420,13 @@ unsafe fn item_icon(path: &str, px: i32) -> HICON {
     let Ok(f) = item.cast::<IShellItemImageFactory>() else { return null_mut() };
     let Ok(bmp) = f.GetImage(SIZE { cx: px, cy: px }, SIIGBF_ICONONLY) else { return null_mut() };
     let color = bmp.0 as HBITMAP;
-    let mask = CreateBitmap(px, px, 1, 1, null()); // ignored: the 32-bit colour bitmap carries the alpha
+    let mut bm: BITMAP = zeroed();
+    let (bw, bh) = if GetObjectW(color, size_of::<BITMAP>() as i32, &mut bm as *mut _ as *mut _) != 0 && bm.bmWidth > 0 && bm.bmHeight > 0 {
+        (bm.bmWidth, bm.bmHeight)
+    } else {
+        (px, px)
+    };
+    let mask = CreateBitmap(bw, bh, 1, 1, null()); // ignored: the 32-bit colour bitmap carries the alpha
     let mut ii = ICONINFO { fIcon: 1, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
     let ic = CreateIconIndirect(&mut ii);
     DeleteObject(mask);
@@ -1437,7 +1464,8 @@ fn clear_icon_cache() {
     ICON_CACHE.with_borrow_mut(|c| c.clear());
 }
 
-/// Extracts top-down premultiplied ARGB pixels from any `HICON` via dual black/white background rendering.
+/// Extracts top-down premultiplied ARGB pixels directly from 32-bit `HICON` bitmaps via `GetDIBits`,
+/// falling back to dual black/white background rendering for legacy `< 32 bpp` or zero-alpha icons.
 unsafe fn extract_icon_rgba(icon: HICON) -> Option<CachedIcon> {
     if icon.is_null() {
         return None;
@@ -1446,24 +1474,20 @@ unsafe fn extract_icon_rgba(icon: HICON) -> Option<CachedIcon> {
     if GetIconInfo(icon, &mut ii) == 0 {
         return None;
     }
-    let (mut w, mut h) = (32i32, 32i32);
+    let (mut w, mut h, mut bpp) = (32i32, 32i32, 0u16);
     let mut bm: BITMAP = zeroed();
     if !ii.hbmColor.is_null() && GetObjectW(ii.hbmColor, size_of::<BITMAP>() as i32, &mut bm as *mut _ as *mut _) != 0 {
         w = bm.bmWidth;
         h = bm.bmHeight;
+        bpp = bm.bmBitsPixel;
     } else if !ii.hbmMask.is_null() && GetObjectW(ii.hbmMask, size_of::<BITMAP>() as i32, &mut bm as *mut _ as *mut _) != 0 {
         w = bm.bmWidth;
         h = (bm.bmHeight / 2).max(1);
     }
-    if !ii.hbmColor.is_null() {
-        DeleteObject(ii.hbmColor);
-    }
-    if !ii.hbmMask.is_null() {
-        DeleteObject(ii.hbmMask);
-    }
-    let nw = if w > 0 { w.clamp(1, 128) } else { 32 };
-    let nh = if h > 0 { h.clamp(1, 128) } else { 32 };
+    let nw = if w > 0 { w.clamp(1, 256) } else { 32 };
+    let nh = if h > 0 { h.clamp(1, 256) } else { 32 };
     let len = (nw * nh) as usize;
+
     let mut bi: BITMAPINFO = zeroed();
     bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
     bi.bmiHeader.biWidth = nw;
@@ -1471,6 +1495,36 @@ unsafe fn extract_icon_rgba(icon: HICON) -> Option<CachedIcon> {
     bi.bmiHeader.biPlanes = 1;
     bi.bmiHeader.biBitCount = 32;
     bi.bmiHeader.biCompression = BI_RGB;
+
+    if !ii.hbmColor.is_null() && bpp == 32 && w == nw && h == nh {
+        let mut direct = vec![0u32; len];
+        let sdc = GetDC(null_mut());
+        let rows = GetDIBits(sdc, ii.hbmColor, 0, nh as u32, direct.as_mut_ptr().cast(), &mut bi, DIB_RGB_COLORS);
+        ReleaseDC(null_mut(), sdc);
+        if rows != 0 && direct.iter().any(|&p| (p >> 24) != 0) {
+            for px in direct.iter_mut() {
+                let a = (*px >> 24) & 255;
+                let r = ((((*px >> 16) & 255) * a + 127) / 255).min(a);
+                let g = ((((*px >> 8) & 255) * a + 127) / 255).min(a);
+                let b = (((*px & 255) * a + 127) / 255).min(a);
+                *px = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+            if !ii.hbmColor.is_null() {
+                DeleteObject(ii.hbmColor);
+            }
+            if !ii.hbmMask.is_null() {
+                DeleteObject(ii.hbmMask);
+            }
+            return Some(CachedIcon { w: nw, h: nh, pixels: direct });
+        }
+    }
+
+    if !ii.hbmColor.is_null() {
+        DeleteObject(ii.hbmColor);
+    }
+    if !ii.hbmMask.is_null() {
+        DeleteObject(ii.hbmMask);
+    }
 
     let wdc = GetDC(null_mut());
     let make_dib = || -> (HDC, HBITMAP, *mut u32) {
@@ -2079,6 +2133,7 @@ pub(crate) unsafe fn sync_bar_size(hwnd: HWND) {
     if cr.right != w || cr.bottom != h || wr.left != x {
         SetWindowPos(hwnd, null_mut(), x, bar_y(), w, h, SWP_NOACTIVATE | SWP_NOZORDER);
         present_bar(hwnd);
+        sync_host_rect();
     }
     second::sync_sizes();
 }
@@ -3151,7 +3206,7 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4], icons: &mut Vec<IconD
             glow(dc, hk, hot == hk, cell(y, sc(24)), pal().bg, pal().hover, brad);
             if !ti.icon.is_null() {
                 let (m, _, dpos) = mag_at((y + sc(12)) as f32, sc(24));
-                let size = (icon_sc(16) as f32 * m).min((cr.right - sc(4)).min(sc(28)) as f32);
+                let size = (icon_sc(16) as f32 * m.min(1.45)).min((cr.right - sc(4)).min(sc(26)) as f32);
                 icons.push(IconDraw { icon: ti.icon, cx: cx as f32, cy: (y + sc(12)) as f32 + dpos, size });
             }
         }
@@ -3582,7 +3637,7 @@ unsafe fn paint_bar_contents(dc: HDC, cr: RECT, icons: &mut Vec<IconDraw>) {
             glow(dc, hk, hot == hk, cell(x, sc(24)), pal().bg, pal().hover, brad);
             if !ti.icon.is_null() {
                 let (m, tdy, tdx) = mag_at((x + sc(12)) as f32, sc(24));
-                let size = (icon_sc(16) as f32 * m).min((h - sc(6)).min(sc(28)) as f32);
+                let size = (icon_sc(16) as f32 * m.min(1.45)).min((h - sc(6)).min(sc(26)) as f32);
                 let cy_f = ((mid + tdy / 2) as f32).max(size * 0.5 + sc(1) as f32);
                 icons.push(IconDraw { icon: ti.icon, cx: (x + sc(12)) as f32 + tdx, cy: cy_f, size });
             }
@@ -4389,33 +4444,31 @@ unsafe fn bar_layout(hwnd: HWND) -> Layout {
     layout(if vert() { r.bottom } else { r.right })
 }
 
-/// Screen coordinates of a notification icon (or the overflow chevron) for `Shell_NotifyIconGetRect`.
+/// Screen coordinates of a notification icon (or the cursor/flyout icon) for `Shell_NotifyIconGetRect`.
 pub(crate) unsafe fn tray_item_rect(h: HWND, uid: u32, guid: [u8; 16], has_guid: bool) -> RECT {
-    let bar = BAR.load(Relaxed) as HWND;
-    if bar.is_null() || IsWindow(bar) == 0 {
-        return RECT { left: 0, top: 0, right: 24, bottom: 24 };
-    }
-    let mut wr: RECT = zeroed();
-    if GetWindowRect(bar, &mut wr) == 0 {
-        return RECT { left: 0, top: 0, right: 24, bottom: 24 };
-    }
-    let l = bar_layout(bar);
-    let slot = bar_idx()
-        .iter()
-        .position(|&idx| {
-            TAPPS.with_borrow(|t| {
-                t.get(idx).is_some_and(|x| (has_guid && guid != [0; 16] && x.guid == guid) || (x.hwnd == h && x.uid == uid))
-            })
+    let slot_opt = bar_idx().iter().position(|&idx| {
+        TAPPS.with_borrow(|t| {
+            t.get(idx).is_some_and(|x| (has_guid && guid != [0; 16] && x.guid == guid) || (x.hwnd == h && x.uid == uid))
         })
-        .map(|p| p as i32 + tray_slot_offset())
-        .unwrap_or(0);
-    if vert() {
-        let top = wr.top + l.apps.0 + slot * sc(24);
-        RECT { left: wr.left, top, right: wr.right, bottom: top + sc(24) }
-    } else {
-        let left = wr.left + l.apps.0 + slot * sc(24);
-        RECT { left, top: wr.top, right: left + sc(24), bottom: wr.bottom }
+    });
+    let bar = BAR.load(Relaxed) as HWND;
+    if let Some(pos) = slot_opt {
+        let mut wr: RECT = zeroed();
+        if !bar.is_null() && IsWindow(bar) != 0 && IsWindowVisible(bar) != 0 && GetWindowRect(bar, &mut wr) != 0 {
+            let l = bar_layout(bar);
+            let slot = pos as i32 + tray_slot_offset();
+            return if vert() {
+                let top = wr.top + l.apps.0 + slot * sc(24);
+                RECT { left: wr.left, top, right: wr.right, bottom: top + sc(24) }
+            } else {
+                let left = wr.left + l.apps.0 + slot * sc(24);
+                RECT { left, top: wr.top, right: left + sc(24), bottom: wr.bottom }
+            };
+        }
     }
+    let (cx, cy) = last_tray_pos().unwrap_or_else(|| cursor());
+    let half = sc(12).max(12);
+    RECT { left: cx - half, top: cy - half, right: cx + half, bottom: cy + half }
 }
 
 /// Registers the bar as an appbar with explorer (again after explorer restarts: its list starts empty).

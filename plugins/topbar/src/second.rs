@@ -266,6 +266,25 @@ pub(crate) unsafe fn sync_sizes() {
     }
 }
 
+/// Whether a non-maximized foreground window on monitor `m` overlaps this secondary floating dock.
+unsafe fn sec_dock_covered(m: [i32; 4], b: [i32; 4]) -> bool {
+    if !dock() {
+        return false;
+    }
+    let fg = GetForegroundWindow();
+    if fg.is_null() || IsIconic(fg) != 0 || IsZoomed(fg) != 0 || fg == BAR.load(Relaxed) as HWND || fly::any_open() {
+        return false;
+    }
+    if BARS.with_borrow(|bars| bars.iter().any(|s| s.hwnd == fg)) {
+        return false;
+    }
+    let mut r: RECT = zeroed();
+    if GetWindowRect(fg, &mut r) == 0 {
+        return false;
+    }
+    r.right > m[0] && r.left < m[2] && r.bottom > b[1] && r.top < b[3] && r.right > b[0] && r.left < b[2]
+}
+
 /// Hidden under a fullscreen window of its monitor, and with auto-hide while the pointer is away.
 pub(crate) unsafe fn update(main: HWND) {
     let list = bar_handles();
@@ -297,11 +316,13 @@ pub(crate) unsafe fn update(main: HWND) {
                     pt.y >= m[3] - trig && pt.y < m[3]
                 };
             let is_cov = covered == Some(m);
+            let dock_cov = sec_dock_covered(m, b);
+            let dynamic_hide = ah || dock_cov;
             let popup_open = fly::any_open();
-            if is_cov || !ah || popup_open || over {
+            if is_cov || !dynamic_hide || popup_open || over {
                 s.desk_t = now;
             }
-            s.desk_hide = !is_cov && ah && now.saturating_sub(s.desk_t) >= delay;
+            s.desk_hide = !is_cov && dynamic_hide && now.saturating_sub(s.desk_t) >= delay;
             let want = !is_cov && !s.desk_hide;
             let need_init = want && IsWindowVisible(s.hwnd) == 0 && !s.anim_active;
             if s.want_show != want || need_init {
@@ -740,10 +761,17 @@ unsafe fn panel(hwnd: HWND, kind: fly::Kind) {
 }
 
 unsafe fn press_button(hwnd: HWND, i: i32, msg: u32) {
+    let mut b: RECT = zeroed();
+    GetWindowRect(hwnd, &mut b);
+    let mut pt: POINT = zeroed();
+    GetCursorPos(&mut pt);
     match i {
         CLOCK if msg == WM_LBUTTONDOWN => panel(hwnd, fly::Kind::Cal),
         0 if msg == WM_LBUTTONDOWN => panel(hwnd, fly::Kind::Start),
-        0 if msg == WM_RBUTTONDOWN => start_menu(),
+        0 if msg == WM_RBUTTONDOWN => {
+            start_menu();
+            fly::move_menu_to_bar(b, pt.x, at_top());
+        }
         1.. => {
             let wins = BTNS.with_borrow(|b| b.get(i as usize).map(|b| b.wins.clone())).unwrap_or_default();
             let at = wins.iter().position(|&w| w == GetForegroundWindow());
@@ -753,15 +781,17 @@ unsafe fn press_button(hwnd: HWND, i: i32, msg: u32) {
                     bring(w);
                 }
                 WM_LBUTTONDOWN => click(i, true, false),
-                WM_RBUTTONDOWN => app_menu(BAR.load(Relaxed) as HWND, i),
+                WM_RBUTTONDOWN => {
+                    app_menu(BAR.load(Relaxed) as HWND, i);
+                    fly::move_menu_to_bar(b, pt.x, at_top());
+                }
                 WM_MBUTTONDOWN => click(i, false, true),
                 _ => {}
             }
         }
         NONE if msg == WM_RBUTTONDOWN => {
-            let mut pt: POINT = zeroed();
-            GetCursorPos(&mut pt);
             fly::context_menu(pt.x);
+            fly::move_menu_to_bar(b, pt.x, at_top());
         }
         _ => {}
     }

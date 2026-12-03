@@ -80,8 +80,9 @@ pub(crate) unsafe fn tray_msg(d: &[u8]) {
     let u = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap());
     let (op, flags, uid) = (u(4), u(20), u(16));
     let h = u(12) as i32 as isize as HWND;
-    let has_guid = flags & 0x20 != 0;
-    let guid: [u8; 16] = if has_guid { d[944..960].try_into().unwrap() } else { [0; 16] };
+    let guid: [u8; 16] = d[944..960].try_into().unwrap();
+    let has_guid = flags & 0x20 != 0 || (op == 4 && guid != [0; 16]);
+    let guid = if has_guid { guid } else { [0; 16] };
     TAPPS.with_borrow_mut(|t| {
         let keys: Vec<(usize, u32, [u8; 16])> = t.iter().map(|x| (x.hwnd as usize, x.uid, x.guid)).collect();
         let pos = find_tray_slot(&keys, h as usize, uid, guid, has_guid);
@@ -155,6 +156,20 @@ fn taskband(skip: &mut Vec<HWND>, code: WPARAM, w: HWND, alive: impl Fn(HWND) ->
     true
 }
 
+/// Parses `Shell_NotifyIconGetRect` (`WM_COPYDATA` `dwData == 3`) payload variants.
+fn parse_tray_rect_query(d: &[u8]) -> Option<(u32, usize, u32, [u8; 16], bool)> {
+    let u = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap());
+    for off in [0usize, 4, 8] {
+        if d.len() >= off + 4 && matches!(u(off), 1 | 2) {
+            let h = if d.len() >= off + 12 { u(off + 8) as i32 as isize as usize } else { 0 };
+            let uid = if d.len() >= off + 16 { u(off + 12) } else { 0 };
+            let guid: [u8; 16] = if d.len() >= off + 32 { d[off + 16..off + 32].try_into().unwrap() } else { [0; 16] };
+            return Some((u(off), h, uid, guid, guid != [0; 16]));
+        }
+    }
+    None
+}
+
 pub(crate) unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg != 0 && msg == SH_MSG.get() {
         // ITaskbarList on the task band we named in TaskbandHWND. Tauri's skipTaskbar works this way, and Tauri sends it again
@@ -169,7 +184,7 @@ pub(crate) unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM,
     }
     if msg == WM_COPYDATA {
         let c = &*(lp as *const Cds);
-        if c.dw == 1 && c.cb >= 964 {
+        if c.dw == 1 && c.cb >= 960 {
             tray_msg(std::slice::from_raw_parts(c.p, c.cb as usize));
             let fly = TRAYFLY.get();
             if !fly.is_null() && IsWindowVisible(fly) != 0 && over_idx().is_empty() && !TRAY_DRAG_ACTIVE.get() {
@@ -182,24 +197,12 @@ pub(crate) unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM,
             }
             return 1;
         }
-        if c.dw == 3 && c.cb >= 12 {
-            let d = std::slice::from_raw_parts(c.p, c.cb as usize);
-            let u = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap());
-            let query = if matches!(u(0), 1 | 2) { u(0) } else if d.len() >= 8 && matches!(u(4), 1 | 2) { u(4) } else { 0 };
-            if query != 0 {
-                let (h, uid, guid, has_guid) = if d.len() >= 32 && matches!(u(0), 1 | 2) {
-                    let g: [u8; 16] = d[16..32].try_into().unwrap();
-                    (u(8) as i32 as isize as HWND, u(12), g, g != [0; 16])
-                } else if d.len() >= 36 {
-                    let g: [u8; 16] = d[20..36].try_into().unwrap();
-                    (u(12) as i32 as isize as HWND, u(16), g, g != [0; 16])
-                } else {
-                    (null_mut(), 0, [0; 16], false)
-                };
-                let rc = tray_item_rect(h, uid, guid, has_guid);
-                let (px, py) = if query == 1 { (rc.left, rc.top) } else { (rc.right, rc.bottom) };
-                return ((px as u16 as usize) | ((py as u16 as usize) << 16)) as LRESULT;
-            }
+        if c.dw == 3 {
+            let d = if !c.p.is_null() { std::slice::from_raw_parts(c.p, c.cb as usize) } else { &[] };
+            let (query, h, uid, guid, has_guid) = parse_tray_rect_query(d).unwrap_or((1, 0, 0, [0; 16], false));
+            let rc = tray_item_rect(h as HWND, uid, guid, has_guid);
+            let (px, py) = if query == 2 { (rc.right, rc.bottom) } else { (rc.left, rc.top) };
+            return ((px as u16 as usize) | ((py as u16 as usize) << 16)) as LRESULT;
         }
         // SHAppBarMessage (our own bar's work-area reservation, ABM_SETSTATE...) also goes to "Shell_TrayWnd": hand it to explorer's
         // with a timeout: a hung explorer must not freeze the bar
@@ -212,6 +215,13 @@ pub(crate) unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM,
 
 thread_local! {
     static LAST_CLICK: Cell<(usize, u32, u32)> = const { Cell::new((0, 0, 0)) }; // (icon window, icon id, tick) of the last left click
+    static LAST_TRAY_POS: Cell<(i32, i32, u64)> = const { Cell::new((0, 0, 0)) }; // screen position and timestamp of last tray interaction
+}
+
+/// Recent screen coordinates where a tray icon was clicked (valid for 5 s).
+pub(crate) unsafe fn last_tray_pos() -> Option<(i32, i32)> {
+    let (x, y, t) = LAST_TRAY_POS.get();
+    (t != 0 && now_ms().saturating_sub(t) <= 5000).then_some((x, y))
 }
 
 /// Posts the same messages explorer would for a click on the icon; the app shows its own window or menu.
@@ -223,6 +233,7 @@ pub(crate) unsafe fn tray_click(t: (HWND, u32, u32, u32), left: bool) {
     AllowSetForegroundWindow(u32::MAX); // helper/companion processes (Electron, tray daemons) may open the menu
     let mut pt: POINT = zeroed();
     GetCursorPos(&mut pt);
+    LAST_TRAY_POS.set((pt.x, pt.y, now_ms()));
     let xy = ((pt.x as u16 as u32) | ((pt.y as u16 as u32) << 16)) as usize;
     let post = |ev: u32| {
         if ver >= 4 {
@@ -381,6 +392,23 @@ mod tests {
         let entries = [("a.exe", false), ("b.exe", true), ("c.exe", false), ("d.exe", false)];
         let shown = vec!["d.exe".to_string(), "b.exe".to_string(), "a.exe".to_string()];
         assert_eq!(bar_idx_from(&entries, &shown), vec![3, 0]);
+    }
+
+    #[test]
+    fn parse_tray_rect_query_handles_shell_variants() {
+        let mut v1 = vec![0u8; 32];
+        v1[0..4].copy_from_slice(&1u32.to_le_bytes());
+        v1[8..12].copy_from_slice(&0x1234u32.to_le_bytes());
+        v1[12..16].copy_from_slice(&7u32.to_le_bytes());
+        v1[16..32].copy_from_slice(&[9u8; 16]);
+        assert_eq!(parse_tray_rect_query(&v1), Some((1, 0x1234, 7, [9u8; 16], true)));
+
+        let mut v2 = vec![0u8; 36];
+        v2[0..4].copy_from_slice(&32u32.to_le_bytes());
+        v2[4..8].copy_from_slice(&2u32.to_le_bytes());
+        v2[12..16].copy_from_slice(&0x5678u32.to_le_bytes());
+        v2[16..20].copy_from_slice(&11u32.to_le_bytes());
+        assert_eq!(parse_tray_rect_query(&v2), Some((2, 0x5678, 11, [0u8; 16], false)));
     }
 }
 
