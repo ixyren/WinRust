@@ -1039,19 +1039,36 @@ pub fn context_menu(x: i32) {
     });
 }
 
+fn fly_offset(k: Kind, e: f32) -> (i32, i32) {
+    let d = ((1.0 - e) * sc(if k == Kind::Start { 20 } else { 14 }) as f32) as i32;
+    if vert() {
+        if i18n::style::side() == i18n::style::Side::Left { (-d, 0) } else { (d, 0) }
+    } else if at_top() {
+        (0, -d)
+    } else {
+        (0, d)
+    }
+}
+
 /// Starts the fade-out of the open flyout (it stays as a ghost window until the fade ends).
 pub fn close() {
     let h = FH.replace(null_mut());
-    FLY.set(None);
+    let kind = FLY.take();
     if h.is_null() {
         return;
     }
     unsafe {
         kill_ghost();
-        GHOST.set((h, now_ms(), FIN.get()));
         KillTimer(h, 1);
         KillTimer(h, 2);
-        SetTimer(h, 3, 15, None);
+        KillTimer(h, 3);
+        if !i18n::style::fly_anim_on() {
+            DestroyWindow(h);
+            return;
+        }
+        GHOST.set((h, now_ms(), FIN.get()));
+        let _ = kind;
+        crate::vsync_request_fly(h);
     }
 }
 
@@ -1068,26 +1085,34 @@ unsafe fn kill_ghost() {
     }
 }
 
-/// One frame of a flyout fade: opening rises up from the bar while fading in, closing fades out while sinking back down.
+/// One frame of a flyout fade: opening slides from the docked edge with quintic ease-out, closing fades out while sinking back.
 unsafe fn anim_step(hw: HWND) {
     let now = now_ms();
     let (g, gt0, gpos) = GHOST.get();
     if hw == g {
         let t = (now.saturating_sub(gt0) as f32 / 150.0).min(1.0);
-        let q = t * t;
+        let q = t * t * t;
+        let (dx, dy) = fly_offset(Kind::Menu, 1.0 - q);
         SetLayeredWindowAttributes(hw, 0, ((1.0 - q) * 255.0) as u8, LWA_ALPHA);
-        SetWindowPos(hw, null_mut(), gpos.0, gpos.1 + (q * sc(10) as f32) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        SetWindowPos(hw, null_mut(), gpos.0 + dx, gpos.1 + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         if t >= 1.0 {
             kill_ghost();
+        } else {
+            crate::vsync_request_fly(hw);
         }
     } else if hw == FH.get() {
-        let t = (now.saturating_sub(T0.get()) as f32 / 220.0).min(1.0);
-        let p = 1.0 - (1.0 - t).powi(3);
+        let k = FLY.get().unwrap_or(Kind::Menu);
+        let dur = if k == Kind::Start { 240.0 } else { 200.0 };
+        let t = (now.saturating_sub(T0.get()) as f32 / dur).min(1.0);
+        let p = crate::ease_out_quint(t);
         SetLayeredWindowAttributes(hw, 0, (p * 255.0) as u8, LWA_ALPHA);
         let (x, y) = FIN.get();
-        SetWindowPos(hw, null_mut(), x, y + ((1.0 - p) * sc(14) as f32) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        let (dx, dy) = fly_offset(k, p);
+        SetWindowPos(hw, null_mut(), x + dx, y + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         if t >= 1.0 {
             KillTimer(hw, 3);
+        } else {
+            crate::vsync_request_fly(hw);
         }
     } else {
         KillTimer(hw, 3);
@@ -1113,7 +1138,8 @@ pub(crate) fn move_to_bar(k: Kind, bar: RECT, top: bool) {
     let x = if k == Kind::Start { (bar.left + bar.right - w) / 2 } else { bar.right - w - sc(8) };
     let y = if top { bar.bottom + sc(8) } else { bar.top - sc(8) - h };
     FIN.set((x, y));
-    unsafe { SetWindowPos(FH.get(), null_mut(), x, y + sc(14), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+    let (dx, dy) = if i18n::style::fly_anim_on() { fly_offset(k, 0.0) } else { (0, 0) };
+    unsafe { SetWindowPos(FH.get(), null_mut(), x + dx, y + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
 }
 
 pub fn toggle(k: Kind) {
@@ -1168,8 +1194,10 @@ pub fn toggle(k: Kind) {
         // min/max, not clamp: a page taller than the screen (the bar page at 150 %) made clamp panic and the menu never
         // showed on a side bar (#271)
         let fy = if vert() && k == Kind::Menu { (MENU_X.get() - h / 2).min(GetSystemMetrics(SM_CYSCREEN) - h - sc(8)).max(sc(8)) } else { pop_y(h) }; // above the bar (below it at the top of the screen)
-        let hw = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, class.as_ptr(), null(), WS_POPUP, x, fy + sc(14), w, h, null_mut(), null_mut(), GetModuleHandleW(null()), null());
-        SetLayeredWindowAttributes(hw, 0, 0, LWA_ALPHA); // starts invisible, anim_step fades it in
+        let anim = i18n::style::fly_anim_on();
+        let (dx, dy) = if anim { fly_offset(k, 0.0) } else { (0, 0) };
+        let hw = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, class.as_ptr(), null(), WS_POPUP, x + dx, fy + dy, w, h, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+        SetLayeredWindowAttributes(hw, 0, if anim { 0 } else { 255 }, LWA_ALPHA); // anim_step fades it in
         if k == Kind::Start {
             // accept file drops (an app dragged onto the panel is added to Start); the bar may be elevated, so lift UIPI for them
             DragAcceptFiles(hw, 1);
@@ -1185,7 +1213,9 @@ pub fn toggle(k: Kind) {
         ShowWindow(hw, SW_SHOW);
         force_fg(hw);
         SetTimer(hw, 1, 1000, None);
-        SetTimer(hw, 3, 15, None);
+        if anim {
+            crate::vsync_request_fly(hw);
+        }
     }
 }
 
@@ -2045,7 +2075,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
 // ---------- window proc ----------
 
 unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg == WM_TIMER && wp == 3 {
+    if msg == crate::WM_VSYNC_FLY || (msg == WM_TIMER && wp == 3) {
         anim_step(hw); // also for the fading-out ghost window
         return 0;
     }

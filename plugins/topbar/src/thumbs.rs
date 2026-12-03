@@ -81,10 +81,13 @@ pub(crate) unsafe fn register(host: HWND, wins: &[HWND], rects: &[RECT]) -> Vec<
             return 0;
         }
         let mut src = SIZE { cx: 0, cy: 0 };
-        DwmQueryThumbnailSourceSize(id, &mut src);
+        if DwmQueryThumbnailSourceSize(id, &mut src) != 0 || src.cx <= 0 || src.cy <= 0 {
+            DwmUnregisterThumbnail(id);
+            return 0;
+        }
         let a = preview_area(r);
         let (aw, ah) = ((a.right - a.left) as f32, (a.bottom - a.top) as f32);
-        let k = if src.cx > 0 && src.cy > 0 { (aw / src.cx as f32).min(ah / src.cy as f32).min(1.0) } else { 1.0 };
+        let k = (aw / src.cx as f32).min(ah / src.cy as f32).min(1.0);
         let (dw, dh) = ((src.cx as f32 * k) as i32, (src.cy as f32 * k) as i32);
         let (dx, dy) = (a.left + (aw as i32 - dw) / 2, a.top + (ah as i32 - dh) / 2);
         let p = DWM_THUMBNAIL_PROPERTIES {
@@ -162,6 +165,13 @@ thread_local! {
     static PV: RefCell<(Vec<HWND>, Vec<RECT>, Vec<isize>, Option<usize>)> = const { RefCell::new((Vec::new(), Vec::new(), Vec::new(), None)) };
     static PV_BTN: Cell<i32> = const { Cell::new(NONE) };
     static PV_AWAY: Cell<u64> = const { Cell::new(0) };
+    static PV_T0: Cell<u64> = const { Cell::new(0) };
+    static PV_ANIM: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) unsafe fn is_open() -> bool {
+    let pv = PVWND.get();
+    !pv.is_null() && IsWindowVisible(pv) != 0
 }
 
 /// Shows the windows of app button `btn` as live previews above it. False when it has no windows (the caller shows the tip).
@@ -171,10 +181,22 @@ pub(crate) unsafe fn show_preview(btn: i32, cx: i32) -> bool {
     if wins.is_empty() || pv.is_null() || btn <= 0 {
         return false;
     }
+    let was_open = IsWindowVisible(pv) != 0;
     PV_BTN.set(btn);
     PV_AWAY.set(0);
+    if !was_open && i18n::style::fly_anim_on() {
+        SetLayeredWindowAttributes(pv, 0, 0, LWA_ALPHA);
+        PV_T0.set(now_ms());
+        PV_ANIM.set(true);
+    } else {
+        SetLayeredWindowAttributes(pv, 0, 255, LWA_ALPHA);
+        PV_ANIM.set(false);
+    }
     layout(pv, wins, cx);
-    SetTimer(pv, 1, 150, None); // hides it once the pointer has left both the button and the previews
+    if PV_ANIM.get() {
+        vsync_request_fly(pv);
+    }
+    SetTimer(pv, 1, 120, None); // hides it once the pointer has left both the button and the previews
     true
 }
 
@@ -205,6 +227,7 @@ pub(crate) unsafe fn hide_preview() {
     if pv.is_null() || IsWindowVisible(pv) == 0 {
         return;
     }
+    PV_ANIM.set(false);
     KillTimer(pv, 1);
     ShowWindow(pv, SW_HIDE);
     let (_, _, mut ids, _) = PV.take();
@@ -216,10 +239,28 @@ pub(crate) unsafe extern "system" fn pv_proc(hwnd: HWND, msg: u32, wp: WPARAM, l
     let (x, y) = ((lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
     match msg {
         WM_PAINT => PV.with_borrow(|(w, r, ids, sel)| paint(hwnd, w, r, ids, *sel)),
+        WM_ERASEBKGND => return 1,
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,
+        WM_VSYNC_FLY if PV_ANIM.get() => {
+            let t = ((now_ms().saturating_sub(PV_T0.get()) as f32) / 140.0).clamp(0.0, 1.0);
+            let e = ease_out_quint(t);
+            SetLayeredWindowAttributes(hwnd, 0, (255.0 * e) as u8, LWA_ALPHA);
+            if t >= 1.0 || IsWindowVisible(hwnd) == 0 {
+                PV_ANIM.set(false);
+            } else {
+                vsync_request_fly(hwnd);
+            }
+        }
         WM_MOUSEMOVE => {
+            let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+            TrackMouseEvent(&mut tme);
             let k = PV.with_borrow(|p| card_at(&p.1, x, y));
             if PV.with_borrow_mut(|p| std::mem::replace(&mut p.3, k)) != k {
+                InvalidateRect(hwnd, null(), 0);
+            }
+        }
+        WM_MOUSELEAVE => {
+            if PV.with_borrow_mut(|p| p.3.take()).is_some() {
                 InvalidateRect(hwnd, null(), 0);
             }
         }

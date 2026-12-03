@@ -105,9 +105,11 @@ fn saved_place() -> Option<(bool, RECT)> {
     (!unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONULL) }.is_null()).then_some((max, r))
 }
 /// The bar's actual edge wins over a stale work area left by its previous position.
-fn bar_strips(side: winrust_common::style::Side, theme: winrust_common::style::Style, autohide: bool, b: RECT, sh: i32) -> (i32, i32) {
-    use winrust_common::style::{Side, Style};
-    if autohide || (theme == Style::Dock && side == Side::Bottom) { return (0, 0); }
+fn bar_strips(side: winrust_common::style::Side, theme: winrust_common::style::Style, shape: winrust_common::style::BarShape, autohide: bool, b: RECT, sh: i32) -> (i32, i32) {
+    use winrust_common::style::{BarShape, Side, Style};
+    let floating = matches!(shape, BarShape::FloatingRounded | BarShape::FloatingPill | BarShape::CompactFit)
+        || (shape == BarShape::Auto && matches!(theme, Style::Dock | Style::MacOS));
+    if autohide || (floating && side == Side::Bottom) { return (0, 0); }
     if side == Side::Top || (side == Side::Bottom && theme == Style::Tiling) {
         (b.bottom.max(0), 0)
     } else if side == Side::Bottom {
@@ -128,7 +130,7 @@ fn work_strips() -> (i32, i32) {
     use winrust_common::style;
     let mut b: RECT = unsafe { std::mem::zeroed() };
     if unsafe { GetWindowRect(bar, &mut b) } == 0 { return fallback; }
-    bar_strips(style::side(), style::style(), style::autohide(), b, sh)
+    bar_strips(style::side(), style::style(), style::bar_shape(), style::autohide(), b, sh)
 }
 /// What a side bar covers on the left and right (#295).
 fn desk_sides() -> (i32, i32) {
@@ -143,14 +145,17 @@ fn desk_sides() -> (i32, i32) {
     }
 }
 /// Margins of the desktop's icon list, from the bar's real size: its reserved strip (any height, top or bottom).
-/// The dock style reserves nothing but floats over the bottom edge, so it gets a fixed gap while topbar runs.
+/// A floating dock reserves nothing over the bottom edge, so it gets a fixed gap while topbar runs.
 fn desk_top() -> i32 { work_strips().0 + ui::sc(8) }
 fn desk_bottom() -> i32 {
+    use winrust_common::style::{self, BarShape, Style};
     let (top, reserved) = work_strips();
     if reserved > 0 { return reserved + ui::sc(4); }
     if top > 0 { return 0; } // a top bar leaves the bottom edge available for desktop icons
     let bar_up = unsafe { !FindWindowW(w("topbar").as_ptr(), ptr::null()).is_null() };
-    if bar_up && winrust_common::style::style() == winrust_common::style::Style::Dock { ui::sc(52) } else { ui::sc(8) }
+    let floating = matches!(style::bar_shape(), BarShape::FloatingRounded | BarShape::FloatingPill | BarShape::CompactFit)
+        || (style::bar_shape() == BarShape::Auto && matches!(style::style(), Style::Dock | Style::MacOS));
+    if bar_up && floating { ui::sc(52) } else { ui::sc(8) }
 }
 const WM_THUMB: u32 = WM_APP + 2; // worker -> UI: wp = Box<(era, row, HBITMAP)>
 const WM_ICON: u32 = WM_APP + 10; // icon worker -> UI: wp = Box<(era, row, iIcon)>
@@ -3280,13 +3285,15 @@ mod tests {
 
     #[test]
     fn desktop_follows_the_bars_current_edge() {
-        use winrust_common::style::{Side, Style};
+        use winrust_common::style::{BarShape, Side, Style};
         let top = super::RECT { left: 0, top: 0, right: 1920, bottom: 34 };
         let bottom = super::RECT { left: 0, top: 1046, right: 1920, bottom: 1080 };
-        assert_eq!(super::bar_strips(Side::Top, Style::Normal, false, top, 1080), (34, 0));
-        assert_eq!(super::bar_strips(Side::Bottom, Style::Normal, false, bottom, 1080), (0, 34));
-        assert_eq!(super::bar_strips(Side::Bottom, Style::Tiling, false, top, 1080), (34, 0));
-        assert_eq!(super::bar_strips(Side::Top, Style::Normal, true, top, 1080), (0, 0));
+        assert_eq!(super::bar_strips(Side::Top, Style::Normal, BarShape::Auto, false, top, 1080), (34, 0));
+        assert_eq!(super::bar_strips(Side::Bottom, Style::Normal, BarShape::Auto, false, bottom, 1080), (0, 34));
+        assert_eq!(super::bar_strips(Side::Bottom, Style::Tiling, BarShape::Auto, false, top, 1080), (34, 0));
+        assert_eq!(super::bar_strips(Side::Top, Style::Normal, BarShape::Auto, true, top, 1080), (0, 0));
+        assert_eq!(super::bar_strips(Side::Bottom, Style::MacOS, BarShape::Auto, false, bottom, 1080), (0, 0));
+        assert_eq!(super::bar_strips(Side::Bottom, Style::Normal, BarShape::CompactFit, false, bottom, 1080), (0, 0));
     }
 
     #[test]

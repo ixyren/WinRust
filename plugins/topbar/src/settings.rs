@@ -8,6 +8,7 @@ pub(crate) unsafe fn style_menu() {
     let items = vec![
         fly::MItem::head(t!("Внешний вид", "Look", ja: "外観", pt: "Aparência", zh: "外观", es: "Apariencia")),
         fly::MItem::new(t!("Тема", "Theme", ja: "テーマ", pt: "Tema", zh: "主题", es: "Tema")).hint(style_name(style())).swatch(i18n::style::pal().accent),
+        fly::MItem::new(t!("Форма и углы", "Shape & corners", ja: "形状と角丸", pt: "Forma e cantos", zh: "形状与圆角", es: "Forma y esquinas")).hint(shape_name(st::bar_shape())),
         fly::MItem::new(t!("Цвета и прозрачность", "Colors and transparency", ja: "色と透明度", pt: "Cores e transparência", zh: "颜色与透明度", es: "Colores y transparencia")).hint("›"),
         fly::MItem::new(t!("Сохранённые виды", "Saved looks", ja: "保存した外観", pt: "Aparências salvas", zh: "已保存的外观", es: "Apariencias guardadas")).hint("›"),
         fly::MItem::new(t!("Язык", "Language", ja: "言語", pt: "Idioma", zh: "语言", es: "Idioma")).hint(i18n::lang().name()),
@@ -15,25 +16,28 @@ pub(crate) unsafe fn style_menu() {
         fly::MItem::new(t!("Где панель", "Where the bar is", ja: "バーの位置", pt: "Onde fica a barra", zh: "任务栏位置", es: "Dónde está la barra")).hint(side_name(st::side())),
         fly::MItem::new(t!("Размер", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小", es: "Tamaño")).hint(format!("{} · {} %", size_name(st::bar_size()), st::icon_size())),
         fly::MItem::new(t!("Кнопки на панели", "Buttons on the bar", ja: "バーのボタン", pt: "Botões na barra", zh: "任务栏按钮", es: "Botones en la barra")).hint(if st::align_left() { t!("слева", "left", ja: "左", pt: "à esquerda", zh: "靠左", es: "a la izquierda") } else { t!("по центру", "centered", ja: "中央", pt: "no centro", zh: "居中", es: "centrados") }),
+        fly::MItem::new(t!("Анимации", "Animations", ja: "アニメーション", pt: "Animações", zh: "动画", es: "Animaciones")).hint("›"),
         fly::MItem::new(t!("Прятать панель, пока она не нужна", "Hide the bar until needed", ja: "必要なときだけバーを表示", pt: "Esconder a barra até ser necessária", zh: "不用时隐藏任务栏", es: "Ocultar la barra hasta que se necesite")).on(st::autohide()),
         fly::MItem::new(t!("Окна и мониторы", "Windows and monitors", ja: "ウィンドウとモニター", pt: "Janelas e monitores", zh: "窗口与显示器", es: "Ventanas y monitores")).hint("›"),
         fly::MItem::new(t!("Сбросить всё по умолчанию…", "Reset everything to defaults…", ja: "すべて初期設定に戻す…", pt: "Restaurar tudo ao padrão…", zh: "将所有设置恢复默认…", es: "Restablecer todo por defecto…")).danger().sep(),
     ];
     gear_page("\u{E713}", t!("Настройки панели", "Bar settings", ja: "バーの設定", pt: "Configurações da barra", zh: "任务栏设置", es: "Configuración de la barra"), t!("Вид панели и программ WinRust", "Look of the bar and the WinRust programs", ja: "バーと WinRust プログラムの外観", pt: "Aparência da barra e dos programas da WinRust", zh: "任务栏与 WinRust 程序的外观", es: "Apariencia de la barra y de los programas de WinRust"), items, |i| match i {
         1 => theme_page(),
-        2 => colors_page(),
-        3 => templates_page(),
-        4 => language_page(),
-        6 => side_page(),
-        7 => size_page(),
-        8 => buttons_page(),
-        9 => {
+        2 => shape_page(),
+        3 => colors_page(),
+        4 => templates_page(),
+        5 => language_page(),
+        7 => side_page(),
+        8 => size_page(),
+        9 => buttons_page(),
+        10 => anim_page(),
+        11 => {
             st::set_autohide(!st::autohide()); // the reserved strip comes or goes with it
             relook(true);
             style_menu();
         }
-        10 => windows_page(),
-        11 => reset_page(),
+        12 => windows_page(),
+        13 => reset_page(),
         _ => {}
     });
 }
@@ -54,12 +58,85 @@ pub(crate) fn style_name(s: i18n::style::Style) -> &'static str {
         Normal => t!("Обычный", "Normal", ja: "通常", pt: "Normal", zh: "正常", es: "Normal"),
         Terminal => t!("Терминал", "Terminal", ja: "ターミナル", pt: "Terminal", zh: "终端", es: "Terminal"),
         Dock => t!("Плавающий док", "Floating dock", ja: "フローティング ドック", pt: "Dock flutuante", zh: "悬浮停靠", es: "Dock flotante"),
+        MacOS => "macOS",
         Tiling => t!("Тайлинг", "Tiling", ja: "タイル表示", pt: "Lado a lado", zh: "平铺", es: "Mosaico"),
         Road => t!("Белая дорога", "White road", ja: "白い道", pt: "Estrada branca", zh: "白色道路", es: "Camino blanco"),
         Ruby => t!("Рубин", "Ruby", ja: "ルビー", pt: "Rubi", zh: "红宝石", es: "Rubí"),
         Win98 => "Windows 98",
         Win7 => "Windows 7",
     }
+}
+
+pub(crate) fn shape_name(s: i18n::style::BarShape) -> &'static str {
+    use i18n::style::BarShape::*;
+    match s {
+        Auto => t!("Авто (по теме)", "Auto (by theme)", ja: "自動 (テーマ別)", pt: "Auto (por tema)", zh: "自动（按主题）", es: "Auto (según tema)"),
+        Full => t!("На всю ширину", "Full width", ja: "全幅", pt: "Largura total", zh: "全宽", es: "Ancho completo"),
+        FloatingRounded => t!("Плавающая скруглённая", "Floating rounded", ja: "フローティング角丸", pt: "Flutuante arredondada", zh: "悬浮圆角", es: "Flotante redondeada"),
+        FloatingPill => t!("Плавающая капсула", "Floating pill", ja: "フローティングピル", pt: "Cápsula flutuante", zh: "悬浮胶囊", es: "Píldora flotante"),
+        CompactFit => t!("macOS Док (по содержимому)", "macOS Dock (content fit)", ja: "macOS ドック (中身に合わせる)", pt: "Dock macOS (ajustado ao conteúdo)", zh: "macOS 停靠栏（贴合内容）", es: "Dock macOS (ajustado al contenido)"),
+    }
+}
+
+pub(crate) fn radius_name(r: u8) -> &'static str {
+    match r {
+        0 => t!("Острые (0 px)", "Square (0 px)", ja: "角ばった (0 px)", pt: "Retos (0 px)", zh: "直角 (0 px)", es: "Cuadrados (0 px)"),
+        6 => t!("Слегка (6 px)", "Subtle (6 px)", ja: "控えめ (6 px)", pt: "Sutis (6 px)", zh: "微圆角 (6 px)", es: "Sutiles (6 px)"),
+        14 => t!("Скруглённые (14 px)", "Rounded (14 px)", ja: "丸み (14 px)", pt: "Arredondados (14 px)", zh: "圆角 (14 px)", es: "Redondeados (14 px)"),
+        99 => t!("Капсула (макс.)", "Pill (max)", ja: "ピル型 (最大)", pt: "Cápsula (máx.)", zh: "胶囊 (最大)", es: "Píldora (máx.)"),
+        _ => t!("Авто (по теме)", "Auto (by theme)", ja: "自動 (テーマ別)", pt: "Auto (por tema)", zh: "自动（按主题）", es: "Auto (según tema)"),
+    }
+}
+
+pub(crate) unsafe fn shape_page() {
+    use i18n::style::{self as st, BarShape};
+    const SHAPES: [BarShape; 5] = [BarShape::Auto, BarShape::Full, BarShape::FloatingRounded, BarShape::FloatingPill, BarShape::CompactFit];
+    const RADII: [u8; 5] = [255, 0, 6, 14, 99];
+    let mut items = vec![back(), fly::MItem::head(t!("Форма панели", "Bar shape", ja: "バーの形状", pt: "Forma da barra", zh: "任务栏形状", es: "Forma de la barra")).sep()];
+    items.extend(SHAPES.iter().map(|&sh| fly::MItem::new(shape_name(sh)).on(st::bar_shape() == sh)));
+    items.push(fly::MItem::head(t!("Скругление углов", "Corner radius", ja: "角の丸み", pt: "Raio dos cantos", zh: "圆角半径", es: "Radio de esquinas")));
+    items.extend(RADII.iter().map(|&r| fly::MItem::new(radius_name(r)).on(st::corner_radius() == r)));
+    gear_page("\u{E7C4}", t!("Форма и углы", "Shape & corners", ja: "形状と角丸", pt: "Forma e cantos", zh: "形状与圆角", es: "Forma y esquinas"), t!("Ширина панели и радиус углов", "Bar footprint and corner roundness", ja: "バーの幅と角の丸み", pt: "Formato da barra e cantos", zh: "任务栏形态与圆角", es: "Formato de barra y redondeo"), items, |i| {
+        if let Some(&sh) = i.checked_sub(2).and_then(|k| SHAPES.get(k)) {
+            st::set_bar_shape(sh);
+        } else if let Some(&r) = i.checked_sub(8).and_then(|k| RADII.get(k)) {
+            st::set_corner_radius(r);
+        } else {
+            return style_menu();
+        }
+        relook(true);
+        shape_page();
+    });
+}
+
+pub(crate) unsafe fn anim_page() {
+    use i18n::style as st;
+    let hv = st::hover_anim();
+    let items = vec![
+        back(),
+        fly::MItem::head(t!("Панель и меню", "Bar & menus", ja: "バーとメニュー", pt: "Barra e menus", zh: "任务栏与菜单", es: "Barra y menús")).sep(),
+        fly::MItem::new(t!("Плавное скрытие и появление панели", "Smooth bar hide/reveal", ja: "バーの滑らかな表示・非表示", pt: "Ocultar/mostrar barra suave", zh: "平滑隐藏/显示任务栏", es: "Mostrar/ocultar barra suave")).on(st::bar_anim_on()),
+        fly::MItem::new(t!("Плавное меню Пуск и всплывающие окна", "Smooth Start & flyouts", ja: "スタートとポップアップの滑らかな動き", pt: "Iniciar e painéis suaves", zh: "开始菜单与浮窗平滑动画", es: "Inicio y paneles suaves")).on(st::fly_anim_on()),
+        fly::MItem::head(t!("Наведение на значки", "Icons on hover", ja: "ホバー時のアイコン", pt: "Ícones ao passar o mouse", zh: "悬停图标效果", es: "Iconos al pasar el cursor")),
+        fly::MItem::new(t!("Выкл", "Off", ja: "オフ", pt: "Desativado", zh: "关闭", es: "Desactivado")).on(hv == 0),
+        fly::MItem::new(t!("Мягкий подъём", "Subtle lift", ja: "控えめな浮き上がり", pt: "Elevação sutil", zh: "柔和微抬", es: "Elevación sutil")).on(hv == 1),
+        fly::MItem::new(t!("Увеличение macOS", "macOS magnification wave", ja: "macOS 拡大ウェーブ", pt: "Ampliação estilo macOS", zh: "macOS 放大波浪", es: "Ampliación estilo macOS")).on(hv == 2),
+        fly::MItem::head(t!("Нажатие и запуск", "Click & open", ja: "クリックと起動", pt: "Clique e abertura", zh: "点击与启动", es: "Clic y apertura")),
+        fly::MItem::new(t!("Подпрыгивание и всплеск при нажатии", "Bounce & launch feedback", ja: "クリック時のバウンス", pt: "Animação de salto ao abrir", zh: "点击弹跳反馈", es: "Rebote al pulsar y abrir")).on(st::open_anim()),
+    ];
+    gear_page("\u{E945}", t!("Анимации", "Animations", ja: "アニメーション", pt: "Animações", zh: "动画", es: "Animaciones"), t!("Плавность панели, меню и значков", "Smoothness of bar, menus, and icons", ja: "バー・メニュー・アイコンの滑らかさ", pt: "Suavidade da barra, menus e ícones", zh: "任务栏、菜单和图标的流畅度", es: "Fluidez de la barra, menús e iconos"), items, |i| {
+        match i {
+            2 => st::set_bar_anim_on(!st::bar_anim_on()),
+            3 => st::set_fly_anim_on(!st::fly_anim_on()),
+            5 => st::set_hover_anim(0),
+            6 => st::set_hover_anim(1),
+            7 => st::set_hover_anim(2),
+            9 => st::set_open_anim(!st::open_anim()),
+            _ => return style_menu(),
+        }
+        InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0);
+        anim_page();
+    });
 }
 
 /// Repaints the bar in the new look; `moved` = its place or size may have changed too.
@@ -117,6 +194,7 @@ pub(crate) fn size_name(n: u8) -> &'static str {
     match n {
         0 => t!("Маленькая", "Small", ja: "小", pt: "Pequena", zh: "小", es: "Pequeña"),
         2 => t!("Большая", "Large", ja: "大", pt: "Grande", zh: "大", es: "Grande"),
+        3 => t!("Очень большая", "Extra large", ja: "特大", pt: "Extragrande", zh: "超大", es: "Muy grande"),
         _ => t!("Обычная", "Normal", ja: "通常", pt: "Normal", zh: "正常", es: "Normal"),
     }
 }
@@ -141,19 +219,19 @@ pub(crate) unsafe fn side_page() {
 /// The bar's thickness and the size of the icons on it, on one page.
 pub(crate) unsafe fn size_page() {
     use i18n::style as st;
-    const ICONS: [u8; 6] = [50, 60, 70, 80, 90, 100];
+    const ICONS: [u8; 9] = [40, 50, 60, 70, 80, 90, 100, 115, 130];
     let mut items = vec![back(), fly::MItem::head(t!("Панель", "Bar", ja: "バー", pt: "Barra", zh: "任务栏", es: "Barra")).sep()];
-    items.extend((0..3u8).map(|n| fly::MItem::new(size_name(n)).on(st::bar_size() == n)));
+    items.extend((0..4u8).map(|n| fly::MItem::new(size_name(n)).on(st::bar_size() == n)));
     items.push(fly::MItem::head(t!("Значки", "Icons", ja: "アイコン", pt: "Ícones", zh: "图标", es: "Iconos")));
     items.extend(ICONS.iter().map(|&v| fly::MItem::new(format!("{v} %")).on(st::icon_size() == v)));
     gear_page("\u{E740}", t!("Размер", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小", es: "Tamaño"), t!("Толщина панели и размер значков", "How thick the bar is and how big its icons are", ja: "バーの太さとアイコンの大きさ", pt: "Espessura da barra e tamanho dos ícones", zh: "任务栏粗细与图标大小", es: "Grosor de la barra y tamaño de los iconos"), items, |i| {
         match i {
-            2..=4 => {
+            2..=5 => {
                 st::set_bar_size((i - 2) as u8);
                 relook(true);
             }
             _ => {
-                let Some(&v) = i.checked_sub(6).and_then(|k| ICONS.get(k)) else { return style_menu() };
+                let Some(&v) = i.checked_sub(7).and_then(|k| ICONS.get(k)) else { return style_menu() };
                 st::set_icon_size(v);
                 reload_icons();
                 relook(false);
@@ -225,7 +303,13 @@ pub(crate) unsafe fn apply_opacity(hwnd: HWND) {
 /// the Windows colour dialog; the last row goes back to the chosen theme's colours.
 pub(crate) unsafe fn colors_page() {
     use windows_sys::Win32::UI::Controls::Dialogs::{CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW};
-    const PCT: [u8; 5] = [100, 85, 70, 55, 40];
+    const PCT: [u8; 10] = [100, 95, 90, 85, 80, 70, 60, 50, 40, 30];
+    let presets = [
+        (t!("Обсидиановое стекло", "Obsidian glass", ja: "オブシディアンガラス", pt: "Vidro obsidiana", zh: "黑曜石玻璃", es: "Cristal obsidiana"), rgb(22, 24, 30), rgb(10, 132, 255), rgb(246, 247, 250), 85u8),
+        (t!("Океанский бриз", "Ocean mist", ja: "オーシャンミスト", pt: "Brisa oceânica", zh: "海雾蓝", es: "Brisa oceánica"), rgb(14, 28, 44), rgb(56, 189, 248), rgb(240, 248, 255), 85u8),
+        (t!("Тёплый песок", "Warm sand", ja: "ウォームサンド", pt: "Areia morna", zh: "暖沙色", es: "Arena cálida"), rgb(242, 238, 229), rgb(180, 118, 42), rgb(30, 28, 24), 95u8),
+        (t!("Изумрудная ночь", "Emerald night", ja: "エメラルドナイト", pt: "Noite esmeralda", zh: "翡翠之夜", es: "Noche esmeralda"), rgb(12, 26, 22), rgb(52, 211, 153), rgb(236, 248, 242), 85u8),
+    ];
     let colors = [
         t!("Фон", "Background", ja: "背景", pt: "Fundo", zh: "背景", es: "Fondo"),
         t!("Линии и рамки", "Lines and borders", ja: "線と枠", pt: "Linhas e bordas", zh: "线条与边框", es: "Líneas y bordes"),
@@ -238,16 +322,24 @@ pub(crate) unsafe fn colors_page() {
     let cur = i18n::style::custom_colors().unwrap_or([u32::MAX; 7]);
     let p = i18n::style::pal();
     let now = [p.bg, p.line, p.hover, p.active, p.accent, p.text, p.dim]; // what is shown now: the dialog starts there
-    let mut items = vec![back(), fly::MItem::head(t!("Цвета (точка справа: изменён вами)", "Colors (dot on the right: changed by you)", ja: "色 (右の点: 変更済み)", pt: "Cores (ponto à direita: alterada por você)", zh: "颜色（右侧圆点：已由你更改）", es: "Colores (punto a la derecha: modificado por ti)")).sep()];
+    let mut items = vec![back(), fly::MItem::head(t!("Готовые палитры", "Color presets", ja: "プリセット", pt: "Predefinições", zh: "配色预设", es: "Preajustes de color")).sep()];
+    items.extend(presets.iter().map(|(name, bg, acc, _, _)| fly::MItem::new(*name).swatch(*acc).on(cur[0] == *bg && cur[4] == *acc)));
+    items.push(fly::MItem::head(t!("Цвета (точка справа: изменён вами)", "Colors (dot on the right: changed by you)", ja: "色 (右の点: 変更済み)", pt: "Cores (ponto à direita: alterada por você)", zh: "颜色（右侧圆点：已由你更改）", es: "Colores (punto a la derecha: modificado por ti)")));
     items.extend(colors.iter().enumerate().map(|(i, n)| fly::MItem::new(*n).swatch(now[i]).on(cur[i] != u32::MAX)));
     items.push(fly::MItem::head(t!("Непрозрачность панели", "Bar opacity", ja: "バーの不透明度", pt: "Opacidade da barra", zh: "任务栏不透明度", es: "Opacidad de la barra")));
     items.extend(PCT.iter().map(|&v| fly::MItem::new(if v == 100 { t!("100 %, без прозрачности", "100 %, solid", ja: "100 %、不透明", pt: "100 %, sólida", zh: "100 %，不透明", es: "100 %, sólida").to_string() } else { format!("{v} %") }).on(i18n::style::bar_opacity() == v)));
     items.push(fly::MItem::new(t!("Вернуть цвета темы", "Back to the theme's colors", ja: "テーマの色に戻す", pt: "Voltar às cores do tema", zh: "恢复主题颜色", es: "Volver a los colores del tema")).danger().sep());
-    let (c0, o0) = (2, 3 + colors.len()); // first colour row, first opacity row
+    let (p0, c0, o0) = (2, 3 + presets.len(), 4 + presets.len() + colors.len());
     gear_page("\u{E790}", t!("Цвета и прозрачность", "Colors and transparency", ja: "色と透明度", pt: "Cores e transparência", zh: "颜色与透明度", es: "Colores y transparencia"), t!("Поверх выбранной темы", "On top of the chosen theme", ja: "選択したテーマの上に適用", pt: "Sobre o tema escolhido", zh: "在所选主题之上", es: "Encima del tema elegido"), items, move |i| {
         let bar = BAR.load(Relaxed) as HWND;
         if i == 0 {
             return style_menu();
+        } else if let Some(&(_, bg, acc, txt, op)) = i.checked_sub(p0).and_then(|k| presets.get(k)) {
+            i18n::style::reset_custom();
+            i18n::style::set_custom_color(0, Some(bg));
+            i18n::style::set_custom_color(4, Some(acc));
+            i18n::style::set_custom_color(5, Some(txt));
+            i18n::style::set_bar_opacity(op);
         } else if (c0..c0 + colors.len()).contains(&i) {
             static CUST: std::sync::Mutex<[u32; 16]> = std::sync::Mutex::new([0xFFFFFF; 16]);
             let mut cust = CUST.lock().unwrap();

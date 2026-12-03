@@ -11,6 +11,7 @@ pub enum Style {
     Normal,
     Terminal, // monospace, green on black, square corners
     Dock,     // the bar is a floating pill in the middle
+    MacOS,    // macOS frosted glass dock, compact content-fit & magnification wave
     Tiling,   // a thin status strip at the top, windows side by side
     Road,     // "White road": light ivory, faint triangles in the background
     Ruby,     // deep ruby, a smooth glossy gradient
@@ -18,7 +19,7 @@ pub enum Style {
     Win7,     // BETA: Aero-like glass blue
 }
 
-pub const ALL: [Style; 8] = [Style::Normal, Style::Terminal, Style::Dock, Style::Tiling, Style::Road, Style::Ruby, Style::Win98, Style::Win7];
+pub const ALL: [Style; 9] = [Style::Normal, Style::Terminal, Style::Dock, Style::MacOS, Style::Tiling, Style::Road, Style::Ruby, Style::Win98, Style::Win7];
 
 impl Style {
     pub fn name(self) -> &'static str {
@@ -26,6 +27,7 @@ impl Style {
             Style::Normal => "normal",
             Style::Terminal => "terminal",
             Style::Dock => "dock",
+            Style::MacOS => "macos",
             Style::Tiling => "tiling",
             Style::Road => "road",
             Style::Ruby => "ruby",
@@ -271,13 +273,15 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
 }
 
 /// In the order of `ALL`. Neutral, low-contrast surfaces and one restrained accent (the look of macOS / modern fintech apps).
-pub const PALS: [Pal; 8] = [
+pub const PALS: [Pal; 9] = [
     // normal: graphite with the Apple system blue
     Pal { bg: rgb(22, 22, 24), line: rgb(46, 46, 50), hover: rgb(36, 36, 40), active: rgb(44, 44, 49), accent: rgb(10, 132, 255), text: rgb(245, 245, 247), dim: rgb(142, 142, 147) },
     // terminal: green on black
     Pal { bg: rgb(8, 11, 9), line: rgb(30, 48, 35), hover: rgb(16, 28, 20), active: rgb(22, 38, 27), accent: rgb(74, 222, 128), text: rgb(204, 232, 212), dim: rgb(98, 132, 108) },
     // dock: midnight ink with indigo
     Pal { bg: rgb(17, 18, 25), line: rgb(40, 42, 56), hover: rgb(29, 31, 42), active: rgb(37, 40, 54), accent: rgb(124, 134, 255), text: rgb(240, 241, 246), dim: rgb(138, 142, 160) },
+    // macos: smoked frosted graphite with vivid macOS blue
+    Pal { bg: rgb(28, 30, 36), line: rgb(88, 92, 108), hover: rgb(52, 56, 68), active: rgb(68, 74, 92), accent: rgb(10, 132, 255), text: rgb(248, 249, 252), dim: rgb(164, 168, 180) },
     // tiling: dark with amber
     Pal { bg: rgb(16, 17, 20), line: rgb(38, 40, 46), hover: rgb(27, 29, 34), active: rgb(35, 37, 43), accent: rgb(245, 182, 82), text: rgb(224, 226, 231), dim: rgb(120, 125, 138) },
     // white road: warm ivory with gold
@@ -472,12 +476,18 @@ pub fn save_themes(t: &[Theme]) {
 /// Everything the gear menu sets, back to how a fresh install looks (the saved templates stay).
 pub fn reset_all() {
     set_side(Side::Bottom);
+    set_bar_shape(BarShape::Auto);
+    set_corner_radius(255);
     set_bar_size(1);
     set_icon_size(60);
     set_autohide(false);
     set_align_left(false);
     set_start_left(false);
     set_alttab_per_monitor(false);
+    set_hover_anim(255);
+    set_open_anim(true);
+    set_bar_anim_on(true);
+    set_fly_anim_on(true);
     Theme { name: String::new(), style: Style::Normal, colors: [u32::MAX; 7], opacity: 100 }.apply();
 }
 
@@ -654,11 +664,23 @@ mod tests {
 
     #[test]
     fn icon_size_accepts_menu_choices_only() {
-        assert_eq!(valid_icon_size(50), Some(50));
-        assert_eq!(valid_icon_size(60), Some(60));
-        assert_eq!(valid_icon_size(100), Some(100));
+        for v in [40, 50, 60, 70, 80, 90, 100, 115, 130] {
+            assert_eq!(valid_icon_size(v), Some(v));
+        }
         assert_eq!(valid_icon_size(55), None);
         assert_eq!(valid_icon_size(0), None);
+    }
+
+    #[test]
+    fn bar_shape_and_radius_round_trip() {
+        for sh in [BarShape::Auto, BarShape::Full, BarShape::FloatingRounded, BarShape::FloatingPill, BarShape::CompactFit] {
+            assert_eq!(BarShape::parse(sh.name()), sh);
+        }
+        assert_eq!(BarShape::parse("unknown"), BarShape::Auto);
+        for r in [0, 6, 14, 99, 255] {
+            assert_eq!(valid_corner_radius(r), Some(r));
+        }
+        assert_eq!(valid_corner_radius(42), None);
     }
 }
 
@@ -669,10 +691,10 @@ fn size_file() -> Option<PathBuf> {
 static SIZE: AtomicU8 = AtomicU8::new(1);
 static SIZE_AT: AtomicU64 = AtomicU64::new(0);
 
-/// Height class of the topbar: 0 small, 1 normal (default), 2 large. Re-read once a second.
+/// Height class of the topbar: 0 compact, 1 normal (default), 2 large, 3 extra large. Re-read once a second.
 pub fn bar_size() -> u8 {
     if now_ms().saturating_sub(SIZE_AT.load(Relaxed)) > 1000 {
-        let v = size_file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| s.trim().parse::<u8>().ok()).filter(|v| *v <= 2).unwrap_or(1);
+        let v = size_file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| s.trim().parse::<u8>().ok()).filter(|v| *v <= 3).unwrap_or(1);
         SIZE.store(v, Relaxed);
         SIZE_AT.store(now_ms(), Relaxed);
     }
@@ -680,11 +702,12 @@ pub fn bar_size() -> u8 {
 }
 
 pub fn set_bar_size(v: u8) {
-    SIZE.store(v.min(2), Relaxed);
+    let v = v.min(3);
+    SIZE.store(v, Relaxed);
     SIZE_AT.store(now_ms(), Relaxed);
     if let Some(f) = size_file() {
         let _ = std::fs::create_dir_all(f.parent().unwrap());
-        let _ = std::fs::write(f, v.min(2).to_string());
+        let _ = std::fs::write(f, v.to_string());
     }
 }
 
@@ -696,7 +719,7 @@ static ICON_SIZE: AtomicU8 = AtomicU8::new(60);
 static ICON_SIZE_AT: AtomicU64 = AtomicU64::new(0);
 
 fn valid_icon_size(v: u8) -> Option<u8> {
-    (50..=100).contains(&v).then_some(v).filter(|v| v % 10 == 0)
+    matches!(v, 40 | 50 | 60 | 70 | 80 | 90 | 100 | 115 | 130).then_some(v)
 }
 
 /// Icon size as a percentage of the original, 60 by default. Re-read once a second.
@@ -740,6 +763,226 @@ pub fn set_alttab_per_monitor(on: bool) {
     MON.store(on as u8, Relaxed);
     MON_AT.store(now_ms(), Relaxed);
     if let Some(f) = mon_file() {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let _ = std::fs::write(f, if on { "1" } else { "0" });
+    }
+}
+
+/// Visual footprint shape of the topbar.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BarShape {
+    Auto,
+    Full,
+    FloatingRounded,
+    FloatingPill,
+    CompactFit,
+}
+
+impl BarShape {
+    pub fn name(self) -> &'static str {
+        match self {
+            BarShape::Auto => "auto",
+            BarShape::Full => "full",
+            BarShape::FloatingRounded => "rounded",
+            BarShape::FloatingPill => "pill",
+            BarShape::CompactFit => "compact",
+        }
+    }
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "full" => BarShape::Full,
+            "rounded" => BarShape::FloatingRounded,
+            "pill" => BarShape::FloatingPill,
+            "compact" => BarShape::CompactFit,
+            _ => BarShape::Auto,
+        }
+    }
+    fn code(self) -> u8 {
+        match self {
+            BarShape::Auto => 0,
+            BarShape::Full => 1,
+            BarShape::FloatingRounded => 2,
+            BarShape::FloatingPill => 3,
+            BarShape::CompactFit => 4,
+        }
+    }
+    fn from_code(c: u8) -> Self {
+        match c {
+            1 => BarShape::Full,
+            2 => BarShape::FloatingRounded,
+            3 => BarShape::FloatingPill,
+            4 => BarShape::CompactFit,
+            _ => BarShape::Auto,
+        }
+    }
+}
+
+fn shape_file() -> Option<PathBuf> {
+    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("bar-shape.txt"))
+}
+
+static SHAPE: AtomicU8 = AtomicU8::new(0);
+static SHAPE_AT: AtomicU64 = AtomicU64::new(0);
+
+pub fn bar_shape() -> BarShape {
+    if now_ms().saturating_sub(SHAPE_AT.load(Relaxed)) > 1000 {
+        let v = shape_file().and_then(|f| std::fs::read_to_string(f).ok()).map(|s| BarShape::parse(&s)).unwrap_or(BarShape::Auto);
+        SHAPE.store(v.code(), Relaxed);
+        SHAPE_AT.store(now_ms(), Relaxed);
+    }
+    BarShape::from_code(SHAPE.load(Relaxed))
+}
+
+pub fn set_bar_shape(v: BarShape) {
+    SHAPE.store(v.code(), Relaxed);
+    SHAPE_AT.store(now_ms(), Relaxed);
+    if let Some(f) = shape_file() {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let _ = std::fs::write(f, v.name());
+    }
+}
+
+fn radius_file() -> Option<PathBuf> {
+    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("bar-radius.txt"))
+}
+
+static RADIUS: AtomicU8 = AtomicU8::new(255);
+static RADIUS_AT: AtomicU64 = AtomicU64::new(0);
+
+fn valid_corner_radius(v: u8) -> Option<u8> {
+    matches!(v, 0 | 6 | 14 | 99 | 255).then_some(v)
+}
+
+/// Bar corner preset: 255 = Auto (from style/shape), 0 = square, 6 = subtle, 14 = rounded, 99 = pill.
+pub fn corner_radius() -> u8 {
+    if now_ms().saturating_sub(RADIUS_AT.load(Relaxed)) > 1000 {
+        let v = radius_file().and_then(|f| std::fs::read_to_string(f).ok())
+            .and_then(|s| s.trim().parse::<u8>().ok()).and_then(valid_corner_radius).unwrap_or(255);
+        RADIUS.store(v, Relaxed);
+        RADIUS_AT.store(now_ms(), Relaxed);
+    }
+    RADIUS.load(Relaxed)
+}
+
+pub fn set_corner_radius(v: u8) {
+    let v = valid_corner_radius(v).unwrap_or(255);
+    RADIUS.store(v, Relaxed);
+    RADIUS_AT.store(now_ms(), Relaxed);
+    if let Some(f) = radius_file() {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let _ = std::fs::write(f, v.to_string());
+    }
+}
+
+fn hover_anim_file() -> Option<PathBuf> {
+    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("hover-anim.txt"))
+}
+
+static HOVER_ANIM: AtomicU8 = AtomicU8::new(255);
+static HOVER_ANIM_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Raw stored hover animation preference (255 = auto, 0 = off, 1 = subtle, 2 = macOS zoom wave).
+pub fn hover_anim_raw() -> u8 {
+    if now_ms().saturating_sub(HOVER_ANIM_AT.load(Relaxed)) > 1000 {
+        let v = hover_anim_file().and_then(|f| std::fs::read_to_string(f).ok())
+            .and_then(|s| s.trim().parse::<u8>().ok()).filter(|v| *v <= 2 || *v == 255).unwrap_or(255);
+        HOVER_ANIM.store(v, Relaxed);
+        HOVER_ANIM_AT.store(now_ms(), Relaxed);
+    }
+    HOVER_ANIM.load(Relaxed)
+}
+
+/// Active hover animation mode: 0 = off, 1 = subtle lift/glow, 2 = macOS magnification wave.
+pub fn hover_anim() -> u8 {
+    match hover_anim_raw() {
+        0..=2 => HOVER_ANIM.load(Relaxed),
+        _ => if style() == Style::MacOS { 2 } else { 1 },
+    }
+}
+
+pub fn set_hover_anim(v: u8) {
+    let v = if v <= 2 { v } else { 255 };
+    HOVER_ANIM.store(v, Relaxed);
+    HOVER_ANIM_AT.store(now_ms(), Relaxed);
+    if let Some(f) = hover_anim_file() {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let _ = std::fs::write(f, v.to_string());
+    }
+}
+
+fn open_anim_file() -> Option<PathBuf> {
+    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("open-anim.txt"))
+}
+
+static OPEN_ANIM: AtomicU8 = AtomicU8::new(1);
+static OPEN_ANIM_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Launch / click bounce animation (on by default unless the file says 0). Re-read once a second.
+pub fn open_anim() -> bool {
+    if now_ms().saturating_sub(OPEN_ANIM_AT.load(Relaxed)) > 1000 {
+        let v = open_anim_file().and_then(|f| std::fs::read_to_string(f).ok()).is_none_or(|s| s.trim() != "0");
+        OPEN_ANIM.store(v as u8, Relaxed);
+        OPEN_ANIM_AT.store(now_ms(), Relaxed);
+    }
+    OPEN_ANIM.load(Relaxed) == 1
+}
+
+pub fn set_open_anim(on: bool) {
+    OPEN_ANIM.store(on as u8, Relaxed);
+    OPEN_ANIM_AT.store(now_ms(), Relaxed);
+    if let Some(f) = open_anim_file() {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let _ = std::fs::write(f, if on { "1" } else { "0" });
+    }
+}
+
+fn bar_anim_file() -> Option<PathBuf> {
+    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("bar-anim.txt"))
+}
+
+static BAR_ANIM: AtomicU8 = AtomicU8::new(1);
+static BAR_ANIM_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Smooth autohide/peek bar reveal animation (on by default unless the file says 0).
+pub fn bar_anim_on() -> bool {
+    if now_ms().saturating_sub(BAR_ANIM_AT.load(Relaxed)) > 1000 {
+        let v = bar_anim_file().and_then(|f| std::fs::read_to_string(f).ok()).is_none_or(|s| s.trim() != "0");
+        BAR_ANIM.store(v as u8, Relaxed);
+        BAR_ANIM_AT.store(now_ms(), Relaxed);
+    }
+    BAR_ANIM.load(Relaxed) == 1
+}
+
+pub fn set_bar_anim_on(on: bool) {
+    BAR_ANIM.store(on as u8, Relaxed);
+    BAR_ANIM_AT.store(now_ms(), Relaxed);
+    if let Some(f) = bar_anim_file() {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let _ = std::fs::write(f, if on { "1" } else { "0" });
+    }
+}
+
+fn fly_anim_file() -> Option<PathBuf> {
+    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("fly-anim.txt"))
+}
+
+static FLY_ANIM: AtomicU8 = AtomicU8::new(1);
+static FLY_ANIM_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Smooth Start menu & flyout open/close animations (on by default unless the file says 0).
+pub fn fly_anim_on() -> bool {
+    if now_ms().saturating_sub(FLY_ANIM_AT.load(Relaxed)) > 1000 {
+        let v = fly_anim_file().and_then(|f| std::fs::read_to_string(f).ok()).is_none_or(|s| s.trim() != "0");
+        FLY_ANIM.store(v as u8, Relaxed);
+        FLY_ANIM_AT.store(now_ms(), Relaxed);
+    }
+    FLY_ANIM.load(Relaxed) == 1
+}
+
+pub fn set_fly_anim_on(on: bool) {
+    FLY_ANIM.store(on as u8, Relaxed);
+    FLY_ANIM_AT.store(now_ms(), Relaxed);
+    if let Some(f) = fly_anim_file() {
         let _ = std::fs::create_dir_all(f.parent().unwrap());
         let _ = std::fs::write(f, if on { "1" } else { "0" });
     }

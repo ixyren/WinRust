@@ -43,18 +43,53 @@ fn own_icon(guid: &[u8; 16]) -> bool {
     matches!(guid[0], 0x73..=0x75) && guid[1..] == [0xAE, 0x20, 0x78, 0xE3, 0x23, 0x29, 0x42, 0x82, 0xC1, 0xE4, 0x1C, 0xB6, 0x7D, 0x5B, 0x9C]
 }
 
+fn find_tray_slot(items: &[(usize, u32, [u8; 16])], h: usize, uid: u32, guid: [u8; 16], has_guid: bool) -> Option<usize> {
+    if has_guid && guid != [0; 16] {
+        if let Some(i) = items.iter().position(|(_, _, g)| *g == guid) {
+            return Some(i);
+        }
+        return items.iter().position(|(eh, eu, g)| *eh == h && *eu == uid && *g == [0; 16]);
+    }
+    items.iter().position(|(eh, eu, _)| *eh == h && *eu == uid)
+}
+
+/// Removes tray entries whose callback window no longer exists so closed/crashed apps never leave dead icons behind.
+pub(crate) unsafe fn prune_dead_tray() {
+    TAPPS.with_borrow_mut(|t| {
+        let mut i = 0;
+        while i < t.len() {
+            if !t[i].hwnd.is_null() && IsWindow(t[i].hwnd) == 0 {
+                let dead = t.remove(i);
+                if !dead.icon.is_null() {
+                    DestroyIcon(dead.icon);
+                }
+            } else {
+                i += 1;
+            }
+        }
+    });
+}
+
 /// WM_COPYDATA (dwData 1) from Shell_NotifyIcon: u32 magic, u32 NIM_*, then the platform-neutral NOTIFYICONDATA
 /// (32-bit handles): hWnd@12 uID@16 uFlags@20 callback@24 hIcon@28 dwState@288 mask@292 version@808 guid@944.
 pub(crate) unsafe fn tray_msg(d: &[u8]) {
+    if d.len() < 960 {
+        return;
+    }
     let u = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap());
     let (op, flags, uid) = (u(4), u(20), u(16));
     let h = u(12) as i32 as isize as HWND;
-    let guid: [u8; 16] = if flags & 0x20 != 0 { d[944..960].try_into().unwrap() } else { [0; 16] };
+    let has_guid = flags & 0x20 != 0;
+    let guid: [u8; 16] = if has_guid { d[944..960].try_into().unwrap() } else { [0; 16] };
     TAPPS.with_borrow_mut(|t| {
-        let pos = t.iter().position(|x| x.hwnd == h && x.uid == uid && x.guid == guid);
+        let keys: Vec<(usize, u32, [u8; 16])> = t.iter().map(|x| (x.hwnd as usize, x.uid, x.guid)).collect();
+        let pos = find_tray_slot(&keys, h as usize, uid, guid, has_guid);
         match (op, pos) {
             (2, Some(i)) => {
-                DestroyIcon(t.remove(i).icon);
+                let removed = t.remove(i);
+                if !removed.icon.is_null() {
+                    DestroyIcon(removed.icon);
+                }
             }
             (4, Some(i)) => t[i].ver = u(808),
             (0 | 1, _) => {
@@ -62,6 +97,9 @@ pub(crate) unsafe fn tray_msg(d: &[u8]) {
                     Some(i) => i,
                     None if op == 1 => return, // modify of an icon we never saw
                     None => {
+                        if IsWindow(h) == 0 {
+                            return;
+                        }
                         let exe = exe_of(h);
                         let n = exe.rsplit('\\').next().unwrap_or("");
                         if (n == "explorer.exe" && own_icon(&guid)) || n == "topbar.exe" || (n == "onedrive.exe" && hide_onedrive()) {
@@ -72,6 +110,9 @@ pub(crate) unsafe fn tray_msg(d: &[u8]) {
                     }
                 };
                 let x = &mut t[i];
+                if has_guid && guid != [0; 16] {
+                    x.guid = guid;
+                }
                 if flags & 1 != 0 {
                     x.cb = u(24);
                 }
@@ -127,7 +168,31 @@ pub(crate) unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM,
         let c = &*(lp as *const Cds);
         if c.dw == 1 && c.cb >= 964 {
             tray_msg(std::slice::from_raw_parts(c.p, c.cb as usize));
+            let bar = BAR.load(Relaxed) as HWND;
+            if !bar.is_null() {
+                sync_bar_size(bar);
+                InvalidateRect(bar, null(), 0);
+            }
             return 1;
+        }
+        if c.dw == 3 && c.cb >= 12 {
+            let d = std::slice::from_raw_parts(c.p, c.cb as usize);
+            let u = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap());
+            let query = if matches!(u(0), 1 | 2) { u(0) } else if d.len() >= 8 && matches!(u(4), 1 | 2) { u(4) } else { 0 };
+            if query != 0 {
+                let (h, uid, guid, has_guid) = if d.len() >= 32 && matches!(u(0), 1 | 2) {
+                    let g: [u8; 16] = d[16..32].try_into().unwrap();
+                    (u(8) as i32 as isize as HWND, u(12), g, g != [0; 16])
+                } else if d.len() >= 36 {
+                    let g: [u8; 16] = d[20..36].try_into().unwrap();
+                    (u(12) as i32 as isize as HWND, u(16), g, g != [0; 16])
+                } else {
+                    (null_mut(), 0, [0; 16], false)
+                };
+                let rc = tray_item_rect(h, uid, guid, has_guid);
+                let (px, py) = if query == 1 { (rc.left, rc.top) } else { (rc.right, rc.bottom) };
+                return ((px as u16 as usize) | ((py as u16 as usize) << 16)) as LRESULT;
+            }
         }
         // SHAppBarMessage (our own bar's work-area reservation, ABM_SETSTATE...) also goes to "Shell_TrayWnd": hand it to explorer's
         // with a timeout: a hung explorer must not freeze the bar
@@ -145,17 +210,16 @@ thread_local! {
 /// Posts the same messages explorer would for a click on the icon; the app shows its own window or menu.
 pub(crate) unsafe fn tray_click(t: (HWND, u32, u32, u32), left: bool) {
     let (hwnd, uid, cb, ver) = t;
-    if cb == 0 {
+    if cb == 0 || hwnd.is_null() || IsWindow(hwnd) == 0 {
         return;
     }
-    let mut pid = 0u32;
-    GetWindowThreadProcessId(hwnd, &mut pid);
-    AllowSetForegroundWindow(pid); // so the app can bring its popup menu to the front
+    AllowSetForegroundWindow(u32::MAX); // helper/companion processes (Electron, tray daemons) may open the menu
     let mut pt: POINT = zeroed();
     GetCursorPos(&mut pt);
+    let xy = ((pt.x as u16 as u32) | ((pt.y as u16 as u32) << 16)) as usize;
     let post = |ev: u32| {
         if ver >= 4 {
-            PostMessageW(hwnd, cb, ((pt.x as u32 & 0xffff) | (pt.y as u32) << 16) as usize, (ev | (uid & 0xffff) << 16) as isize);
+            PostMessageW(hwnd, cb, xy, (ev | (uid & 0xffff) << 16) as isize);
         } else {
             PostMessageW(hwnd, cb, uid as usize, ev as isize);
         }
@@ -205,6 +269,7 @@ pub(crate) fn toggle_shown(key: &str) {
     }
     let _ = std::fs::write(appdata_file("topbar-tray.txt"), cur.join("\n"));
     SHOWN.set(Some(cur));
+    unsafe { sync_bar_size(BAR.load(Relaxed) as HWND) };
 }
 
 #[cfg(test)]
@@ -227,6 +292,20 @@ mod tests {
         skip.push(gone);
         assert!(!taskband(&mut skip, 1, b, alive));
         assert!(skip.is_empty(), "closed windows are forgotten");
+    }
+
+    #[test]
+    fn tray_slot_matches_guid_or_hwnd_uid() {
+        let ga = [1u8; 16];
+        let gb = [2u8; 16];
+        let items = vec![(100, 0, ga), (100, 0, gb), (200, 7, [0; 16])];
+        // Distinguishes multiple icons on the same hwnd/uid by GUID
+        assert_eq!(find_tray_slot(&items, 100, 0, gb, true), Some(1));
+        // NIM_SETVERSION / NIM_MODIFY omitting NIF_GUID matches by (hwnd, uid)
+        assert_eq!(find_tray_slot(&items, 200, 7, [0; 16], false), Some(2));
+        assert_eq!(find_tray_slot(&items, 100, 0, [0; 16], false), Some(0));
+        // Unknown GUID + already GUID-tagged entry does not hijack it
+        assert_eq!(find_tray_slot(&items, 100, 0, [9u8; 16], true), None);
     }
 }
 
