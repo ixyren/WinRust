@@ -530,6 +530,8 @@ pub fn reset_all() {
     set_bar_anim_on(true);
     set_fly_anim_on(true);
     set_hide_delay_ms(350);
+    set_mag_scale(135);
+    set_mag_spread(50);
     Theme { name: String::new(), style: Style::Normal, colors: [u32::MAX; 7], opacity: 100 }.apply();
 }
 
@@ -729,6 +731,22 @@ mod tests {
         assert_eq!(valid_bar_height_px(18), None);
         assert_eq!(valid_hide_delay(350), Some(350));
         assert_eq!(valid_hide_delay(500), None);
+    }
+
+    #[test]
+    fn mag_scale_and_spread_validate_step_5() {
+        for v in [105, 135, 200] {
+            assert_eq!(valid_mag_scale(v), Some(v));
+        }
+        for v in [100, 133, 205] {
+            assert_eq!(valid_mag_scale(v), None);
+        }
+        for v in [0, 50, 100] {
+            assert_eq!(valid_mag_spread(v), Some(v));
+        }
+        for v in [13, 105] {
+            assert_eq!(valid_mag_spread(v), None);
+        }
     }
 }
 
@@ -1194,6 +1212,76 @@ pub fn set_hide_delay_ms(v: u16) {
     HIDE_DELAY.store(v, Relaxed);
     HIDE_DELAY_AT.store(now_ms(), Relaxed);
     if let Some(f) = hide_delay_file() {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let _ = std::fs::write(f, v.to_string());
+    }
+}
+
+fn mag_scale_file() -> Option<PathBuf> {
+    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("mag-scale.txt"))
+}
+
+static MAG_SCALE: AtomicU8 = AtomicU8::new(135);
+static MAG_SCALE_AT: AtomicU64 = AtomicU64::new(0);
+
+fn valid_mag_scale(v: u8) -> Option<u8> {
+    (105..=200).contains(&v).then_some(v).filter(|v| v % 5 == 0)
+}
+
+/// Peak hover magnification percentage in macOS wave mode (`105..=200`, step 5; default `135`).
+pub fn mag_scale() -> u8 {
+    if now_ms().saturating_sub(MAG_SCALE_AT.load(Relaxed)) > 1000 {
+        let v = mag_scale_file()
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .and_then(valid_mag_scale)
+            .unwrap_or(135);
+        MAG_SCALE.store(v, Relaxed);
+        MAG_SCALE_AT.store(now_ms(), Relaxed);
+    }
+    MAG_SCALE.load(Relaxed)
+}
+
+pub fn set_mag_scale(v: u8) {
+    let v = valid_mag_scale(v).unwrap_or(135);
+    MAG_SCALE.store(v, Relaxed);
+    MAG_SCALE_AT.store(now_ms(), Relaxed);
+    if let Some(f) = mag_scale_file() {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let _ = std::fs::write(f, v.to_string());
+    }
+}
+
+fn mag_spread_file() -> Option<PathBuf> {
+    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("mag-spread.txt"))
+}
+
+static MAG_SPREAD: AtomicU8 = AtomicU8::new(50);
+static MAG_SPREAD_AT: AtomicU64 = AtomicU64::new(0);
+
+fn valid_mag_spread(v: u8) -> Option<u8> {
+    (v <= 100).then_some(v).filter(|v| v % 5 == 0)
+}
+
+/// Neighbor ripple spread percentage in macOS wave mode (`0..=100`, step 5; `0` = only hovered icon; default `50`).
+pub fn mag_spread() -> u8 {
+    if now_ms().saturating_sub(MAG_SPREAD_AT.load(Relaxed)) > 1000 {
+        let v = mag_spread_file()
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .and_then(valid_mag_spread)
+            .unwrap_or(50);
+        MAG_SPREAD.store(v, Relaxed);
+        MAG_SPREAD_AT.store(now_ms(), Relaxed);
+    }
+    MAG_SPREAD.load(Relaxed)
+}
+
+pub fn set_mag_spread(v: u8) {
+    let v = valid_mag_spread(v).unwrap_or(50);
+    MAG_SPREAD.store(v, Relaxed);
+    MAG_SPREAD_AT.store(now_ms(), Relaxed);
+    if let Some(f) = mag_spread_file() {
         let _ = std::fs::create_dir_all(f.parent().unwrap());
         let _ = std::fs::write(f, v.to_string());
     }

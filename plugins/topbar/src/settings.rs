@@ -157,6 +157,7 @@ pub(crate) unsafe fn anim_page() {
         fly::MItem::new(t!("Выкл", "Off", ja: "オフ", pt: "Desativado", zh: "关闭", es: "Desactivado")).on(hv == 0),
         fly::MItem::new(t!("Мягкий подъём", "Subtle lift", ja: "控えめな浮き上がり", pt: "Elevação sutil", zh: "柔和微抬", es: "Elevación sutil")).on(hv == 1),
         fly::MItem::new(t!("Увеличение macOS по всей панели", "macOS full-bar magnification", ja: "macOS 全バー拡大ウェーブ", pt: "Ampliação macOS em toda a barra", zh: "macOS 全栏放大波浪", es: "Ampliación macOS en toda la barra")).on(hv == 2),
+        fly::MItem::new(t!("Сила и волна увеличения", "Magnification strength & ripple", ja: "拡大率と波及範囲", pt: "Força e alcance da ampliação", zh: "放大倍率与波及范围", es: "Fuerza y alcance de ampliación")).hint(format!("{} % · {} %", st::mag_scale(), st::mag_spread())),
         fly::MItem::head(t!("Нажатие и запуск", "Click & open", ja: "クリックと起動", pt: "Clique e abertura", zh: "点击与启动", es: "Clic y apertura")),
         fly::MItem::new(t!("Подпрыгивание и всплеск при нажатии", "Bounce & launch feedback", ja: "クリック時のバウンス", pt: "Animação de salto ao abrir", zh: "点击弹跳反馈", es: "Rebote al pulsar y abrir")).on(st::open_anim()),
     ]);
@@ -169,13 +170,67 @@ pub(crate) unsafe fn anim_page() {
             st::set_hide_delay_ms(ms);
         } else if (11..=13).contains(&i) {
             st::set_hover_anim((i - 11) as u8);
-        } else if i == 15 {
+        } else if i == 14 {
+            return mag_page();
+        } else if i == 16 {
             st::set_open_anim(!st::open_anim());
         } else {
             return style_menu();
         }
         invalidate_bar(BAR.load(Relaxed) as HWND);
+        second::redraw_all();
         anim_page();
+    });
+}
+
+/// Magnification peak scale & neighbor wave spread settings page.
+pub(crate) unsafe fn mag_page() {
+    use i18n::style as st;
+    const SCALE_PRESETS: [u8; 4] = [115, 135, 160, 185];
+    const SPREAD_PRESETS: [u8; 4] = [0, 30, 60, 100];
+    let cur_s = st::mag_scale();
+    let cur_sp = st::mag_spread();
+    let spread_labels = [
+        format!("0 % · {}", t!("Только под курсором", "Hovered icon only", ja: "カーソル下のみ", pt: "Só no ícone atual", zh: "仅当前图标", es: "Solo icono actual")),
+        format!("30 % · {}", t!("Ближайшие значки", "Nearby icons", ja: "近くのアイコン", pt: "Ícones próximos", zh: "相邻图标", es: "Iconos cercanos")),
+        format!("60 % · {}", t!("Средняя волна", "Medium wave", ja: "中程度の波", pt: "Onda média", zh: "中等波浪", es: "Onda media")),
+        format!("100 % · {}", t!("На всю панель", "Full-bar wave", ja: "バー全体の波", pt: "Onda em toda a barra", zh: "全栏波浪", es: "Onda en toda la barra")),
+    ];
+    let mut items = vec![
+        back(),
+        fly::MItem::head(format!("{}: {cur_s} %", t!("Увеличение значка", "Icon magnification", ja: "アイコンの拡大率", pt: "Ampliação do ícone", zh: "图标放大倍率", es: "Ampliación del icono"))).sep(),
+        fly::MItem::new(t!("Меньше (−10 %)", "Less (−10 %)", ja: "小さく (−10 %)", pt: "Menor (−10 %)", zh: "减小 (−10 %)", es: "Menor (−10 %)")),
+        fly::MItem::new(t!("Больше (+10 %)", "More (+10 %)", ja: "大きく (+10 %)", pt: "Maior (+10 %)", zh: "增大 (+10 %)", es: "Mayor (+10 %)")),
+    ];
+    items.extend(SCALE_PRESETS.iter().map(|&v| fly::MItem::new(format!("{v} %")).on(cur_s == v)));
+    items.push(fly::MItem::head(format!("{}: {cur_sp} %", t!("Реакция соседних значков", "Neighbor ripple spread", ja: "隣接アイコンへの波及", pt: "Alcance nos vizinhos", zh: "相邻图标波及范围", es: "Repercusión en vecinos"))));
+    items.push(fly::MItem::new(t!("Уже (−10 %)", "Narrower (−10 %)", ja: "狭く (−10 %)", pt: "Mais estreito (−10 %)", zh: "收窄 (−10 %)", es: "Más estrecho (−10 %)")));
+    items.push(fly::MItem::new(t!("Шире (+10 %)", "Wider (+10 %)", ja: "広く (+10 %)", pt: "Mais amplo (+10 %)", zh: "加宽 (+10 %)", es: "Más amplio (+10 %)")));
+    items.extend(SPREAD_PRESETS.iter().zip(spread_labels.iter()).map(|(&v, lbl)| fly::MItem::new(lbl.clone()).on(cur_sp == v)));
+    gear_page("\u{E71E}", t!("Увеличение macOS", "macOS magnification", ja: "macOS 拡大効果", pt: "Ampliação macOS", zh: "macOS 放大效果", es: "Ampliación macOS"), t!("Сила роста значков и ширина волны", "Icon growth strength and ripple spread", ja: "拡大の大きさと周囲への広がり", pt: "Força do zoom e alcance nos vizinhos", zh: "放大强度与相邻波及范围", es: "Tamaño del zoom y alcance en los demás iconos"), items, move |i| {
+        if i == 0 {
+            return anim_page();
+        } else if i == 2 {
+            st::set_mag_scale(cur_s.saturating_sub(10).max(105));
+        } else if i == 3 {
+            st::set_mag_scale((cur_s + 10).min(200));
+        } else if let Some(&v) = i.checked_sub(4).and_then(|k| SCALE_PRESETS.get(k)) {
+            st::set_mag_scale(v);
+        } else if i == 9 {
+            st::set_mag_spread(cur_sp.saturating_sub(10));
+        } else if i == 10 {
+            st::set_mag_spread((cur_sp + 10).min(100));
+        } else if let Some(&v) = i.checked_sub(11).and_then(|k| SPREAD_PRESETS.get(k)) {
+            st::set_mag_spread(v);
+        } else {
+            return anim_page();
+        }
+        if st::hover_anim() != 2 {
+            st::set_hover_anim(2);
+        }
+        invalidate_bar(BAR.load(Relaxed) as HWND);
+        second::redraw_all();
+        mag_page();
     });
 }
 

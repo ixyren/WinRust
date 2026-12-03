@@ -422,6 +422,7 @@ thread_local! {
     static DESK_T: Cell<u64> = const { Cell::new(0) }; // last moment the bar had a reason to stay on the desktop
     static SCALE: Cell<f32> = const { Cell::new(1.0) };
     static FS_WND: Cell<isize> = const { Cell::new(0) }; // the window last seen fullscreen (fullscreen_now)
+    static FS_PID: Cell<u32> = const { Cell::new(0) }; // owner PID of the last fullscreen window
     static FS_OFF: Cell<u64> = const { Cell::new(0) }; // when a fullscreen window was last missing, ms (0 = it is there)
     static OLD_STATE: Cell<usize> = const { Cell::new(ABS_ALWAYSONTOP as usize) };
     static BAT: Cell<(i32, bool)> = const { Cell::new((-1, false)) }; // (percent or -1 = no battery, on AC)
@@ -1354,27 +1355,36 @@ unsafe fn lnk_target(lnk: &[u16]) -> String {
     .unwrap_or_default()
 }
 
-/// The target's own icon: SHGetFileInfo on the .lnk adds the shortcut arrow, so that is only the fallback.
-unsafe fn lnk_icon(lnk: &[u16], target: &str) -> HICON {
-    let ic = item_icon(&resolve_cmd(&wstr_of(lnk)), icon_px());
+/// High-resolution icon source size so hover magnification downscales sharply instead of stretching small bitmaps.
+fn icon_src_px() -> i32 {
+    (icon_px() * 3).clamp(64, 128)
+}
+
+/// Loads shortcut/target icon rendered cleanly at `px`.
+unsafe fn lnk_icon_at(lnk: &[u16], target: &str, px: i32) -> HICON {
+    let ic = item_icon(&resolve_cmd(&wstr_of(lnk)), px);
     if !ic.is_null() {
         return ic;
     }
     let mut icon: HICON = null_mut();
     if !target.is_empty() {
-        ExtractIconExW(wide(target).as_ptr(), 0, null_mut(), &mut icon, 1);
+        ExtractIconExW(wide(target).as_ptr(), 0, &mut icon, null_mut(), 1);
     }
     if icon.is_null() {
         let mut sfi: SHFILEINFOW = zeroed();
-        SHGetFileInfoW(lnk.as_ptr(), 0, &mut sfi, size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_SMALLICON);
+        SHGetFileInfoW(lnk.as_ptr(), 0, &mut sfi, size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_LARGEICON);
         icon = sfi.hIcon;
     }
     icon
 }
 
-/// Size app icons are drawn at. Icons are loaded at exactly this size:
-/// a 32 px icon stretched by DrawIconEx comes out jagged.
-fn icon_px() -> i32 {
+/// The target's own icon at 1:1 bar size (used by flyouts painting directly at base resolution).
+unsafe fn lnk_icon(lnk: &[u16], target: &str) -> HICON {
+    lnk_icon_at(lnk, target, icon_px())
+}
+
+/// Size app icons are drawn at.
+pub(crate) fn icon_px() -> i32 {
     icon_sc(24)
 }
 
@@ -1397,29 +1407,280 @@ unsafe fn item_icon(path: &str, px: i32) -> HICON {
     ic
 }
 
+struct CachedIcon {
+    w: i32,
+    h: i32,
+    pixels: Vec<u32>, // top-down premultiplied 0xAARRGGBB
+}
+
+pub(crate) struct IconDraw {
+    pub icon: HICON,
+    pub cx: f32,
+    pub cy: f32,
+    pub size: f32,
+}
+
 thread_local! {
     static EXE_ICONS: RefCell<HashMap<String, HICON>> = RefCell::new(HashMap::new()); // crisp icons of running apps, by exe
+    static ICON_CACHE: RefCell<HashMap<usize, CachedIcon>> = RefCell::new(HashMap::new());
+}
+
+pub(crate) fn evict_icon_cache(icon: HICON) {
+    if !icon.is_null() {
+        ICON_CACHE.with_borrow_mut(|c| {
+            c.remove(&(icon as usize));
+        });
+    }
+}
+
+fn clear_icon_cache() {
+    ICON_CACHE.with_borrow_mut(|c| c.clear());
+}
+
+/// Extracts top-down premultiplied ARGB pixels from any `HICON` via dual black/white background rendering.
+unsafe fn extract_icon_rgba(icon: HICON) -> Option<CachedIcon> {
+    if icon.is_null() {
+        return None;
+    }
+    let mut ii: ICONINFO = zeroed();
+    if GetIconInfo(icon, &mut ii) == 0 {
+        return None;
+    }
+    let (mut w, mut h) = (32i32, 32i32);
+    let mut bm: BITMAP = zeroed();
+    if !ii.hbmColor.is_null() && GetObjectW(ii.hbmColor, size_of::<BITMAP>() as i32, &mut bm as *mut _ as *mut _) != 0 {
+        w = bm.bmWidth;
+        h = bm.bmHeight;
+    } else if !ii.hbmMask.is_null() && GetObjectW(ii.hbmMask, size_of::<BITMAP>() as i32, &mut bm as *mut _ as *mut _) != 0 {
+        w = bm.bmWidth;
+        h = (bm.bmHeight / 2).max(1);
+    }
+    if !ii.hbmColor.is_null() {
+        DeleteObject(ii.hbmColor);
+    }
+    if !ii.hbmMask.is_null() {
+        DeleteObject(ii.hbmMask);
+    }
+    let nw = if w > 0 { w.clamp(1, 128) } else { 32 };
+    let nh = if h > 0 { h.clamp(1, 128) } else { 32 };
+    let len = (nw * nh) as usize;
+    let mut bi: BITMAPINFO = zeroed();
+    bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    bi.bmiHeader.biWidth = nw;
+    bi.bmiHeader.biHeight = -nh;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    let wdc = GetDC(null_mut());
+    let make_dib = || -> (HDC, HBITMAP, *mut u32) {
+        let dc = CreateCompatibleDC(wdc);
+        let mut raw: *mut core::ffi::c_void = null_mut();
+        let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut raw, null_mut(), 0);
+        if !bmp.is_null() {
+            SelectObject(dc, bmp);
+        }
+        (dc, bmp, raw as *mut u32)
+    };
+    let (dc_blk, bmp_blk, bits_blk) = make_dib();
+    let (dc_wht, bmp_wht, bits_wht) = make_dib();
+    ReleaseDC(null_mut(), wdc);
+
+    let out = if !dc_blk.is_null() && !dc_wht.is_null() && !bits_blk.is_null() && !bits_wht.is_null() {
+        let blk_slice = std::slice::from_raw_parts_mut(bits_blk, len);
+        let wht_slice = std::slice::from_raw_parts_mut(bits_wht, len);
+        blk_slice.fill(0x0000_0000);
+        wht_slice.fill(0x00FF_FFFF);
+        DrawIconEx(dc_blk, 0, 0, icon, nw, nh, 0, null_mut(), DI_NORMAL);
+        DrawIconEx(dc_wht, 0, 0, icon, nw, nh, 0, null_mut(), DI_NORMAL);
+        GdiFlush();
+        let mut pixels = Vec::with_capacity(len);
+        for i in 0..len {
+            let pb = blk_slice[i];
+            let pw = wht_slice[i];
+            let (rb, gb, bb) = (((pb >> 16) & 255) as i32, ((pb >> 8) & 255) as i32, (pb & 255) as i32);
+            let (rw, gw, bw) = (((pw >> 16) & 255) as i32, ((pw >> 8) & 255) as i32, (pw & 255) as i32);
+            let diff = ((rw - rb).max(0) + (gw - gb).max(0) + (bw - bb).max(0) + 1) / 3;
+            let a = (255 - diff).clamp(0, 255) as u32;
+            let r = (rb.max(0) as u32).min(a);
+            let g = (gb.max(0) as u32).min(a);
+            let b = (bb.max(0) as u32).min(a);
+            pixels.push((a << 24) | (r << 16) | (g << 8) | b);
+        }
+        Some(CachedIcon { w: nw, h: nh, pixels })
+    } else {
+        None
+    };
+
+    if !bmp_blk.is_null() { DeleteObject(bmp_blk); }
+    if !dc_blk.is_null() { DeleteDC(dc_blk); }
+    if !bmp_wht.is_null() { DeleteObject(bmp_wht); }
+    if !dc_wht.is_null() { DeleteDC(dc_wht); }
+    out
+}
+
+/// Smoothly downscales (area-averaged box filter) or upscales (bilinear) premultiplied ARGB `src` into `dst` centered at `(cx, cy)`.
+fn blit_rgba_smooth(dst: &mut [u32], dst_w: i32, dst_h: i32, cx: f32, cy: f32, size: f32, src: &[u32], src_w: i32, src_h: i32) {
+    if dst_w <= 0 || dst_h <= 0 || src_w <= 0 || src_h <= 0 || size <= 0.5 || src.len() < (src_w * src_h) as usize || dst.len() < (dst_w * dst_h) as usize {
+        return;
+    }
+    let half = size * 0.5;
+    let dx0 = (cx - half).floor().max(0.0) as i32;
+    let dx1 = (cx + half).ceil().min(dst_w as f32) as i32;
+    let dy0 = (cy - half).floor().max(0.0) as i32;
+    let dy1 = (cy + half).ceil().min(dst_h as f32) as i32;
+    if dx0 >= dx1 || dy0 >= dy1 {
+        return;
+    }
+    let fx0 = cx - half;
+    let fy0 = cy - half;
+    let inv_size_x = src_w as f32 / size;
+    let inv_size_y = src_h as f32 / size;
+    let downscale = size <= src_w as f32 && size <= src_h as f32;
+
+    for dy in dy0..dy1 {
+        let row_off = (dy * dst_w) as usize;
+        let py0 = (dy as f32 - fy0) * inv_size_y;
+        let py1 = ((dy + 1) as f32 - fy0) * inv_size_y;
+        let pcy = (dy as f32 + 0.5 - fy0) * inv_size_y - 0.5;
+        for dx in dx0..dx1 {
+            let px0 = (dx as f32 - fx0) * inv_size_x;
+            let px1 = ((dx + 1) as f32 - fx0) * inv_size_x;
+            let (sa, sr, sg, sb) = if downscale {
+                let bx0 = px0.max(0.0);
+                let bx1 = px1.min(src_w as f32);
+                let by0 = py0.max(0.0);
+                let by1 = py1.min(src_h as f32);
+                if bx1 <= bx0 || by1 <= by0 {
+                    continue;
+                }
+                let ix0 = (bx0.floor() as i32).clamp(0, src_w - 1);
+                let ix1 = (bx1.ceil() as i32).clamp(ix0 + 1, src_w);
+                let iy0 = (by0.floor() as i32).clamp(0, src_h - 1);
+                let iy1 = (by1.ceil() as i32).clamp(iy0 + 1, src_h);
+                let mut acc_a = 0.0f32;
+                let mut acc_r = 0.0f32;
+                let mut acc_g = 0.0f32;
+                let mut acc_b = 0.0f32;
+                let pixel_area = ((px1 - px0) * (py1 - py0)).max(1e-5);
+                for sy in iy0..iy1 {
+                    let wy = (by1.min((sy + 1) as f32) - by0.max(sy as f32)).max(0.0);
+                    let srow = (sy * src_w) as usize;
+                    for sx in ix0..ix1 {
+                        let wx = (bx1.min((sx + 1) as f32) - bx0.max(sx as f32)).max(0.0);
+                        let w = wx * wy;
+                        let p = src[srow + sx as usize];
+                        acc_a += ((p >> 24) & 255) as f32 * w;
+                        acc_r += ((p >> 16) & 255) as f32 * w;
+                        acc_g += ((p >> 8) & 255) as f32 * w;
+                        acc_b += (p & 255) as f32 * w;
+                    }
+                }
+                (acc_a / pixel_area, acc_r / pixel_area, acc_g / pixel_area, acc_b / pixel_area)
+            } else {
+                // Smooth bilinear filtering with 0.5px boundary fade for upscaling
+                let edge_cov_x = ((dx + 1) as f32 - fx0).min(fx0 + size - dx as f32).clamp(0.0, 1.0);
+                let edge_cov_y = ((dy + 1) as f32 - fy0).min(fy0 + size - dy as f32).clamp(0.0, 1.0);
+                let ec = edge_cov_x * edge_cov_y;
+                if ec <= 0.0 {
+                    continue;
+                }
+                let pcx = ((dx as f32 + 0.5 - fx0) * inv_size_x - 0.5).clamp(0.0, (src_w - 1) as f32);
+                let pcy_c = pcy.clamp(0.0, (src_h - 1) as f32);
+                let x0 = pcx.floor() as i32;
+                let y0 = pcy_c.floor() as i32;
+                let x1 = (x0 + 1).min(src_w - 1);
+                let y1 = (y0 + 1).min(src_h - 1);
+                let tx = pcx - x0 as f32;
+                let ty = pcy_c - y0 as f32;
+                let p00 = src[(y0 * src_w + x0) as usize];
+                let p10 = src[(y0 * src_w + x1) as usize];
+                let p01 = src[(y1 * src_w + x0) as usize];
+                let p11 = src[(y1 * src_w + x1) as usize];
+                let ch = |sh: u32| -> f32 {
+                    let c00 = ((p00 >> sh) & 255) as f32;
+                    let c10 = ((p10 >> sh) & 255) as f32;
+                    let c01 = ((p01 >> sh) & 255) as f32;
+                    let c11 = ((p11 >> sh) & 255) as f32;
+                    let top = c00 + (c10 - c00) * tx;
+                    let bot = c01 + (c11 - c01) * tx;
+                    (top + (bot - top) * ty) * ec
+                };
+                (ch(24), ch(16), ch(8), ch(0))
+            };
+            let sa_i = sa.round().clamp(0.0, 255.0) as u32;
+            if sa_i == 0 {
+                continue;
+            }
+            let sr_i = sr.round().clamp(0.0, 255.0) as u32;
+            let sg_i = sg.round().clamp(0.0, 255.0) as u32;
+            let sb_i = sb.round().clamp(0.0, 255.0) as u32;
+            let inv_a = 255 - sa_i;
+            let d = dst[row_off + dx as usize];
+            let dr = (d >> 16) & 255;
+            let dg = (d >> 8) & 255;
+            let db = d & 255;
+            let out_r = (sr_i + (dr * inv_a + 127) / 255).min(255);
+            let out_g = (sg_i + (dg * inv_a + 127) / 255).min(255);
+            let out_b = (sb_i + (db * inv_a + 127) / 255).min(255);
+            dst[row_off + dx as usize] = 0xFF00_0000 | (out_r << 16) | (out_g << 8) | out_b;
+        }
+    }
+}
+
+/// Blits queued bar and tray icons onto the 32-bit DIB surface using smooth cached resampling.
+pub(crate) unsafe fn draw_icons_smooth(bits: &mut [u32], w: i32, h: i32, icons: &[IconDraw]) {
+    if icons.is_empty() {
+        return;
+    }
+    ICON_CACHE.with_borrow_mut(|cache| {
+        if cache.len() > 256 {
+            cache.clear();
+        }
+        for draw in icons {
+            if draw.icon.is_null() {
+                continue;
+            }
+            let key = draw.icon as usize;
+            if !cache.contains_key(&key) {
+                if let Some(extracted) = extract_icon_rgba(draw.icon) {
+                    cache.insert(key, extracted);
+                }
+            }
+            if let Some(ci) = cache.get(&key) {
+                blit_rgba_smooth(bits, w, h, draw.cx, draw.cy, draw.size, &ci.pixels, ci.w, ci.h);
+            }
+        }
+    });
 }
 
 /// Recreate cached app icons after the size changes so they remain crisp.
 unsafe fn reload_icons() {
+    clear_icon_cache();
+    let src_px = icon_src_px();
     PINS.with_borrow_mut(|pins| {
         for pin in pins.iter_mut() {
-            let icon = lnk_icon(&pin.lnk, &pin.target);
-            if !pin.icon.is_null() { DestroyIcon(pin.icon); }
+            let icon = lnk_icon_at(&pin.lnk, &pin.target, src_px);
+            if !pin.icon.is_null() {
+                evict_icon_cache(pin.icon);
+                DestroyIcon(pin.icon);
+            }
             pin.icon = icon;
         }
     });
     EXE_ICONS.with_borrow_mut(|icons| {
         for icon in icons.values() {
-            if !icon.is_null() { DestroyIcon(*icon); }
+            if !icon.is_null() {
+                evict_icon_cache(*icon);
+                DestroyIcon(*icon);
+            }
         }
         icons.clear();
     });
     refresh_buttons();
 }
 
-/// Icon of a running window for its bar button: its exe's icon at the exact size (cached), else what the window reports.
+/// Icon of a running window for its bar button: its exe's icon at high resolution (cached), else what the window reports.
 /// Apps run by a generic host (Store apps in ApplicationFrameHost, Java games in javaw, scripts in python...) would all
 /// get the host's icon: those keep the window's own icon.
 unsafe fn win_icon(w: HWND) -> HICON {
@@ -1438,7 +1699,7 @@ unsafe fn win_icon(w: HWND) -> HICON {
         }
         return own(w);
     }
-    let ic = EXE_ICONS.with_borrow_mut(|m| *m.entry(exe.clone()).or_insert_with(|| item_icon(&exe, icon_px())));
+    let ic = EXE_ICONS.with_borrow_mut(|m| *m.entry(exe.clone()).or_insert_with(|| item_icon(&exe, icon_src_px())));
     if ic.is_null() { own(w) } else { ic }
 }
 
@@ -1468,7 +1729,7 @@ unsafe fn store_icon(frame: HWND) -> HICON {
         return null_mut();
     }
     let id = format!(r"shell:AppsFolder\{}", wstr_of(&buf));
-    EXE_ICONS.with_borrow_mut(|m| *m.entry(id.clone()).or_insert_with(|| item_icon(&id, icon_px())))
+    EXE_ICONS.with_borrow_mut(|m| *m.entry(id.clone()).or_insert_with(|| item_icon(&id, icon_src_px())))
 }
 
 /// "c:\program files\windowsapps\claude_5.1.0.0_x64__pzs8\app\claude.exe" -> ("claude_pzs8", "app\claude.exe"):
@@ -1666,7 +1927,7 @@ unsafe fn load_pins() {
         let lnk = wide(&f.to_string_lossy());
         let target = lnk_target(&lnk);
         let target = fix_msix_pin(&lnk, &target).unwrap_or(target);
-        let icon = lnk_icon(&lnk, &target);
+        let icon = lnk_icon_at(&lnk, &target, icon_src_px());
         let args = lnk_args(&lnk);
         let aumid = lnk_aumid(&lnk).to_lowercase();
         PINS.with_borrow_mut(|p| p.push(Pin { lnk, target, args, aumid, icon }));
@@ -1819,6 +2080,7 @@ pub(crate) unsafe fn sync_bar_size(hwnd: HWND) {
         SetWindowPos(hwnd, null_mut(), x, bar_y(), w, h, SWP_NOACTIVATE | SWP_NOZORDER);
         present_bar(hwnd);
     }
+    second::sync_sizes();
 }
 
 /// The buttons: on window events (win_event) and every few seconds as a safety net.
@@ -1897,12 +2159,13 @@ unsafe fn paint_power(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell: impl 
     for (i, &k) in power_keys().iter().enumerate() {
         let rc = cell(l.power.0 + i as i32 * sc(32), sc(32));
         glow(dc, k, hot == k, rc, mix(pal().bg, pal().hover, 0.6), mix(pal().hover, pal().accent, 0.35), rad);
-        let (pm, pdy) = if vert() {
+        let (pm, pdy, pdx) = if vert() {
             mag_at((rc.top + rc.bottom) as f32 * 0.5, sc(32))
         } else {
             mag_at((rc.left + rc.right) as f32 * 0.5, sc(32))
         };
-        draw_glyph_mag(dc, f_glyph, if k == POW_R { "\u{E777}" } else { "\u{E7E8}" }, rc, pal().text, pm, pdy / 2);
+        let (dx, dy) = if vert() { (0, pdx.round() as i32) } else { (pdx.round() as i32, pdy / 2) };
+        draw_glyph_mag(dc, f_glyph, if k == POW_R { "\u{E777}" } else { "\u{E7E8}" }, rc, pal().text, pm, dx, dy);
     }
 }
 
@@ -2300,13 +2563,35 @@ unsafe fn fg_covers(bar: HWND) -> Option<RECT> {
     let fs = covers_monitor(r, m, caption, IsZoomed(fg) != 0);
     if fs {
         FS_WND.set(fg as isize);
+        FS_PID.set(fg_pid);
     }
     fs.then_some(m)
 }
 
+/// Pure decision for whether leaving fullscreen should wait for transient mode-switch settle (1.5 s):
+/// only wait when focus is temporarily null or still on the same game process, NEVER when another window/desktop took focus.
+fn should_hold_fs_transition(
+    fg_is_null: bool,
+    fg_visible: bool,
+    fg_iconic: bool,
+    fg_same_pid: bool,
+    fs_wnd_alive: bool,
+    fs_wnd_iconic: bool,
+    fs_wnd_restored_caption: bool,
+) -> bool {
+    if !fs_wnd_alive || fs_wnd_iconic || fs_wnd_restored_caption {
+        return false;
+    }
+    if !fg_is_null && fg_visible && !fg_iconic && !fg_same_pid {
+        return false;
+    }
+    fg_is_null || fg_same_pid
+}
+
 /// A game switching into fullscreen leaves the screen without any foreground window for a moment, again and again until it
 /// settles: the bar must not come back in that moment (it would land on top and knock the game out of fullscreen, which then
-/// tries again, in a loop). So the bar returns only once fullscreen has been gone for 1.5 s without a break.
+/// tries again, in a loop). So when the same game is switching modes we wait 1.5 s; if the user clicked another window or
+/// monitor, reveal immediately.
 unsafe fn fs_settled(now_fs: bool) -> bool {
     if now_fs {
         FS_OFF.set(0);
@@ -2315,9 +2600,25 @@ unsafe fn fs_settled(now_fs: bool) -> bool {
     if !FULLSCREEN.load(Relaxed) {
         return false;
     }
-    // the same window back with a frame (video left fullscreen) or gone: no game switching, no wait (#269)
     let w = FS_WND.get() as HWND;
-    if !w.is_null() && (IsWindow(w) == 0 || (GetForegroundWindow() == w && IsIconic(w) == 0 && GetWindowLongW(w, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION)) {
+    let fs_wnd_alive = !w.is_null() && IsWindow(w) != 0;
+    let fs_wnd_iconic = fs_wnd_alive && IsIconic(w) != 0;
+    let fs_wnd_restored_caption = fs_wnd_alive && GetForegroundWindow() == w && !fs_wnd_iconic && (GetWindowLongW(w, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION);
+    let fg = GetForegroundWindow();
+    let mut fg_pid = 0u32;
+    if !fg.is_null() {
+        GetWindowThreadProcessId(fg, &mut fg_pid);
+    }
+    let fg_same_pid = !fg.is_null() && fg_pid != 0 && (fg_pid == FS_PID.get() || fg_pid == GetCurrentProcessId());
+    if !should_hold_fs_transition(
+        fg.is_null(),
+        !fg.is_null() && IsWindowVisible(fg) != 0,
+        !fg.is_null() && IsIconic(fg) != 0,
+        fg_same_pid,
+        fs_wnd_alive,
+        fs_wnd_iconic,
+        fs_wnd_restored_caption,
+    ) {
         FS_OFF.set(0);
         return false;
     }
@@ -2356,21 +2657,23 @@ unsafe fn fs_update(hwnd: HWND) {
     let vis = BAR_P.get() > 0.05;
     let trig = sc(6).max(4);
     let stay_pad = sc(10);
-    let over = if vert() {
-        if i18n::style::side() == i18n::style::Side::Left {
-            if vis { pt.x < bar_h() + stay_pad } else { pt.x < trig }
+    let on_primary = pt.x >= 0 && pt.x < sw && pt.y >= 0 && pt.y < sh;
+    let over = on_primary
+        && if vert() {
+            if i18n::style::side() == i18n::style::Side::Left {
+                if vis { pt.x < bar_h() + stay_pad } else { pt.x < trig }
+            } else if vis {
+                pt.x >= sw - bar_h() - stay_pad
+            } else {
+                pt.x >= sw - trig
+            }
+        } else if at_top() {
+            if vis { pt.y < bar_h() + stay_pad } else { pt.y < trig }
         } else if vis {
-            pt.x >= sw - bar_h() - stay_pad
+            pt.y >= sh - bar_h() - dock_gap() - stay_pad
         } else {
-            pt.x >= sw - trig
-        }
-    } else if at_top() {
-        if vis { pt.y < bar_h() + stay_pad } else { pt.y < trig }
-    } else if vis {
-        pt.y >= sh - bar_h() - dock_gap() - stay_pad
-    } else {
-        pt.y >= sh - trig
-    };
+            pt.y >= sh - trig
+        };
     let popup_open = fly::any_open() || IsWindowVisible(TRAYFLY.get()) != 0 || thumbs::is_open() || TRAY_DRAG_ACTIVE.get();
     let dock_cov = dock_covered();
     DOCK_HIDE.store(dock_cov, Relaxed);
@@ -2695,22 +2998,41 @@ unsafe fn step_mag() {
     }
 }
 
-/// Gaussian magnification scale `(scale_mul, dy_lift_px)` for any bar item centered at axis coordinate `cx`.
-unsafe fn mag_at(cx: f32, base_w: i32) -> (f32, i32) {
-    if i18n::style::hover_anim() != 2 {
-        return (1.0, 0);
+/// Evaluates Gaussian / isolated magnification `(scale_mul, dy_lift_px, dx_push_px)` for any bar item centered at `cx`.
+pub(crate) fn mag_eval(cx: f32, mag_pos: f32, strength: f32, base_w: i32, scale_pct: u8, spread_pct: u8, dpi: f32) -> (f32, i32, f32) {
+    if strength <= 0.005 || scale_pct <= 100 {
+        return (1.0, 0, 0.0);
     }
-    let st = MAG_STRENGTH.get();
-    if st <= 0.005 {
-        return (1.0, 0);
-    }
-    let d = (cx - MAG_POS.get()).abs();
-    let sigma = (base_w as f32 * 2.1).max(sc(76) as f32);
-    let g = (-(d * d) / (sigma * sigma)).exp() * st;
-    (1.0 + 0.30 * g, -((sc(4) as f32 * g).round() as i32))
+    let amp = (scale_pct as f32 - 100.0) / 100.0;
+    let d = cx - mag_pos;
+    let ad = d.abs();
+    let (g, dx) = if spread_pct == 0 {
+        let rad = (base_w as f32 * 0.58).max(12.0 * dpi);
+        let t = (1.0 - ad / rad).max(0.0);
+        (t * t * (3.0 - 2.0 * t) * strength, 0.0)
+    } else {
+        let sigma = (base_w as f32 * (0.65 + (spread_pct as f32 / 100.0) * 3.85)).max(24.0 * dpi);
+        let g = (-(ad * ad) / (sigma * sigma)).exp() * strength;
+        let dx = if ad > 0.5 {
+            d.signum() * (ad / sigma) * g * amp * (base_w as f32 * 0.28).min(8.0 * dpi)
+        } else {
+            0.0
+        };
+        (g, dx)
+    };
+    let dy = -((3.5 * dpi * (amp / 0.35).clamp(0.4, 1.8) * g).round() as i32);
+    (1.0 + amp * g, dy, dx)
 }
 
-unsafe fn icon_anim(i: i32, cx: f32, bw: i32, th: f32, tp: f32, key: isize) -> (f32, i32) {
+/// Magnification `(scale_mul, dy_lift_px, dx_push_px)` for any primary-bar item centered at `cx`.
+unsafe fn mag_at(cx: f32, base_w: i32) -> (f32, i32, f32) {
+    if i18n::style::hover_anim() != 2 {
+        return (1.0, 0, 0.0);
+    }
+    mag_eval(cx, MAG_POS.get(), MAG_STRENGTH.get(), base_w, i18n::style::mag_scale(), i18n::style::mag_spread(), SCALE.get())
+}
+
+unsafe fn icon_anim(i: i32, cx: f32, bw: i32, th: f32, tp: f32, key: isize) -> (f32, i32, f32) {
     let open_on = i18n::style::open_anim();
     let pop = if open_on { 0.55 + 0.45 * appear(key) } else { 1.0 };
     let squeeze = if open_on { 1.0 - 0.18 * tp } else { 1.0 };
@@ -2720,16 +3042,16 @@ unsafe fn icon_anim(i: i32, cx: f32, bw: i32, th: f32, tp: f32, key: isize) -> (
     } else {
         0
     };
-    let (zoom, lift) = match i18n::style::hover_anim() {
-        0 => (1.0f32, 0i32),
+    let (zoom, lift, push) = match i18n::style::hover_anim() {
+        0 => (1.0f32, 0i32, 0.0f32),
         2 => mag_at(cx, bw),
-        _ => (1.0 + 0.06 * th, -((sc(1) as f32 * th) as i32)),
+        _ => (1.0 + 0.06 * th, -((sc(1) as f32 * th) as i32), 0.0),
     };
     let _ = i;
-    (pop * squeeze * zoom, lift + bounce)
+    (pop * squeeze * zoom, lift + bounce, push)
 }
 
-unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
+unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4], icons: &mut Vec<IconDraw>) {
     let [f_txt, f_small, f_glyph, f_bold] = fonts;
     let l = layout(cr.bottom);
     let fg = GetForegroundWindow();
@@ -2769,14 +3091,14 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
                 fill(dc, r, mix(pal().bg, pal().accent, 0.4), brad);
             }
             if i == 0 {
-                let (m, _) = mag_at(mid as f32, l.bw);
+                let (m, _, dpos) = mag_at(mid as f32, l.bw);
                 let z = if i18n::style::hover_anim() == 0 { 1.0 } else if i18n::style::hover_anim() == 2 { m } else { 1.0 + 0.12 * th };
                 let s = if i18n::style::open_anim() { 1.0 - 0.2 * tp } else { 1.0 };
                 let t = ((icon_sc(8) as f32) * z * s) as i32;
                 let g = sc(1).max(1);
                 let tint = [mix(pal().accent, pal().text, 0.35), mix(pal().accent, pal().text, 0.15), mix(pal().accent, pal().text, 0.15), pal().accent];
                 for (k, (dx, dy)) in [(-1, -1), (0, -1), (-1, 0), (0, 0)].into_iter().enumerate() {
-                    let (px, py) = (cx + if dx < 0 { -t - g } else { g }, mid + if dy < 0 { -t - g } else { g });
+                    let (px, py) = (cx + if dx < 0 { -t - g } else { g }, mid + dpos.round() as i32 + if dy < 0 { -t - g } else { g });
                     fill(dc, RECT { left: px, top: py, right: px + t, bottom: py + t }, tint[k], sc(3));
                 }
                 continue;
@@ -2787,10 +3109,10 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
             };
             let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic }; // a pin whose icon failed to load (#91)
             let key = b.pin.map(|p| -(p as isize) - 1).or_else(|| b.wins.first().map(|&w| w as isize)).unwrap_or(0);
-            let (mul, dy) = icon_anim(i as i32, mid as f32, l.bw, th, tp, key);
-            let isz = ((icon_px() as f32 * mul) as i32).min(l.bw - sc(2)).max(sc(12));
+            let (mul, dy, dpos) = icon_anim(i as i32, mid as f32, l.bw, th, tp, key);
+            let isz = (icon_px() as f32 * mul).min((cr.right - sc(2)) as f32).min((l.bw + sc(6)) as f32).max(sc(12) as f32);
             if !ic.is_null() {
-                DrawIconEx(dc, cx - isz / 2, mid - isz / 2 + dy / 2, ic, isz, isz, 0, null_mut(), DI_NORMAL);
+                icons.push(IconDraw { icon: ic, cx: (cx + dy / 2) as f32, cy: mid as f32 + dpos, size: isz });
             }
             if !b.wins.is_empty() {
                 // the running-app dot (macOS) or pill stands on the edge facing the screen's border
@@ -2828,9 +3150,9 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
             let hk = TAPP + 1 + k as i32;
             glow(dc, hk, hot == hk, cell(y, sc(24)), pal().bg, pal().hover, brad);
             if !ti.icon.is_null() {
-                let (m, _) = mag_at((y + sc(12)) as f32, sc(24));
-                let size = ((icon_sc(16) as f32 * m) as i32).min(sc(22));
-                DrawIconEx(dc, cx - size / 2, y + (sc(24) - size) / 2, ti.icon, size, size, 0, null_mut(), DI_NORMAL);
+                let (m, _, dpos) = mag_at((y + sc(12)) as f32, sc(24));
+                let size = (icon_sc(16) as f32 * m).min((cr.right - sc(4)).min(sc(28)) as f32);
+                icons.push(IconDraw { icon: ti.icon, cx: cx as f32, cy: (y + sc(12)) as f32 + dpos, size });
             }
         }
     });
@@ -3053,8 +3375,8 @@ unsafe fn bar_fonts() -> [HFONT; 4] {
     fonts
 }
 
-unsafe fn draw_glyph_mag(dc: HDC, base_f: HFONT, glyph: &str, r: RECT, col: u32, mul: f32, dy: i32) {
-    let dr = RECT { left: r.left, top: r.top + dy, right: r.right, bottom: r.bottom + dy };
+unsafe fn draw_glyph_mag(dc: HDC, base_f: HFONT, glyph: &str, r: RECT, col: u32, mul: f32, dx: i32, dy: i32) {
+    let dr = RECT { left: r.left + dx, top: r.top + dy, right: r.right + dx, bottom: r.bottom + dy };
     if (mul - 1.0).abs() < 0.025 {
         SelectObject(dc, base_f);
         text(dc, glyph, dr, col, DT_CENTER);
@@ -3086,13 +3408,16 @@ unsafe fn present_bar(hwnd: HWND) {
     }
     BUSY.set(false);
     step_mag();
-    paint_bar_contents(dc, cr);
+    let mut icons = Vec::new();
+    paint_bar_contents(dc, cr, &mut icons);
     GdiFlush();
+    let pixels = std::slice::from_raw_parts_mut(bits, (w * h) as usize);
+    draw_icons_smooth(pixels, w, h, &icons);
     let rad = bar_radius(h) as f32;
     let bw_px = i18n::style::border_width() as f32 * SCALE.get().max(1.0);
     let sheen = mix(pal().bg, pal().text, if is_macos() || is_floating() { 0.35 } else { 0.14 });
     let top_sheen = !at_top() && !vert();
-    apply_rounded_alpha(std::slice::from_raw_parts_mut(bits, (w * h) as usize), w, h, rad, bw_px, pal().line, sheen, top_sheen);
+    apply_rounded_alpha(pixels, w, h, rad, bw_px, pal().line, sheen, top_sheen);
     let p = BAR_P.get();
     let alpha = if p >= 1.0 {
         (255 * i18n::style::bar_opacity() as u32 / 100) as u8
@@ -3108,7 +3433,10 @@ unsafe fn present_bar(hwnd: HWND) {
 }
 
 pub(crate) unsafe fn update_bar_opacity(hwnd: HWND) {
-    present_bar(hwnd);
+    if hwnd == BAR.load(Relaxed) as HWND {
+        present_bar(hwnd);
+    }
+    second::redraw_all();
 }
 
 unsafe fn paint(hwnd: HWND) {
@@ -3123,7 +3451,7 @@ unsafe fn paint(hwnd: HWND) {
     }
 }
 
-unsafe fn paint_bar_contents(dc: HDC, cr: RECT) {
+unsafe fn paint_bar_contents(dc: HDC, cr: RECT, icons: &mut Vec<IconDraw>) {
     let h = cr.bottom;
     // the background (gradient, facets) is the same every frame: drawn once per size / style, then copied
     BitBlt(dc, 0, 0, cr.right, h, bg_layer(dc, cr), 0, 0, SRCCOPY);
@@ -3134,7 +3462,7 @@ unsafe fn paint_bar_contents(dc: HDC, cr: RECT) {
     'horiz: {
 
     if vert() {
-        paint_vert(dc, cr, [f_txt, f_small, f_glyph, f_bold]);
+        paint_vert(dc, cr, [f_txt, f_small, f_glyph, f_bold], icons);
         break 'horiz;
     }
     let l = layout(cr.right);
@@ -3150,18 +3478,18 @@ unsafe fn paint_bar_contents(dc: HDC, cr: RECT) {
     // the gear: the Style menu
     let gr = RECT { left: l.gear_x, top, right: l.gear_x + sc(GEAR_X.1), bottom: bot };
     glow(dc, GEAR, hot == GEAR, gr, pal().bg, pal().hover, brad);
-    let (gm, gdy) = mag_at((gr.left + gr.right) as f32 * 0.5, sc(GEAR_X.1));
-    draw_glyph_mag(dc, f_glyph, "\u{E713}", gr, if hot == GEAR { pal().text } else { mix(pal().dim, pal().text, 0.5) }, gm, gdy);
+    let (gm, gdy, gdx) = mag_at((gr.left + gr.right) as f32 * 0.5, sc(GEAR_X.1));
+    draw_glyph_mag(dc, f_glyph, "\u{E713}", gr, if hot == GEAR { pal().text } else { mix(pal().dim, pal().text, 0.5) }, gm, gdx.round() as i32, gdy);
 
     // search button (left of Start)
     let sb = RECT { left: l.x0, top, right: l.x0 + l.bw, bottom: bot };
     glow(dc, SEARCH, hot == SEARCH, sb, pal().bg, pal().hover, brad);
-    let (sm, sdy) = mag_at((sb.left + sb.right) as f32 * 0.5, l.bw);
-    draw_glyph_mag(dc, f_glyph, "\u{E721}", sb, if hot == SEARCH { pal().text } else { mix(pal().dim, pal().text, 0.5) }, sm, sdy);
+    let (sm, sdy, sdx) = mag_at((sb.left + sb.right) as f32 * 0.5, l.bw);
+    draw_glyph_mag(dc, f_glyph, "\u{E721}", sb, if hot == SEARCH { pal().text } else { mix(pal().dim, pal().text, 0.5) }, sm, sdx.round() as i32, sdy);
     let tb = RECT { left: l.x0 + l.bw + l.gap, top, right: l.x0 + 2 * l.bw + l.gap, bottom: bot };
     glow(dc, TASKVIEW, hot == TASKVIEW, tb, pal().bg, pal().hover, brad);
-    let (tm_m, tdy) = mag_at((tb.left + tb.right) as f32 * 0.5, l.bw);
-    draw_glyph_mag(dc, f_glyph, "\u{E7C4}", tb, if hot == TASKVIEW { pal().text } else { mix(pal().dim, pal().text, 0.5) }, tm_m, tdy);
+    let (tm_m, tdy, tdx) = mag_at((tb.left + tb.right) as f32 * 0.5, l.bw);
+    draw_glyph_mag(dc, f_glyph, "\u{E7C4}", tb, if hot == TASKVIEW { pal().text } else { mix(pal().dim, pal().text, 0.5) }, tm_m, tdx.round() as i32, tdy);
 
     // Start, pinned apps, open windows (center)
     BTNS.with_borrow(|btns| {
@@ -3180,11 +3508,11 @@ unsafe fn paint_bar_contents(dc: HDC, cr: RECT) {
             }
             if i == 0 {
                 // Windows logo in four tiles, lit from the top left; reacts smoothly to wave & open animation settings
-                let (m, dy) = mag_at(cx_f, l.bw);
+                let (m, dy, dpos) = mag_at(cx_f, l.bw);
                 let z = if i18n::style::hover_anim() == 0 { 1.0 } else if i18n::style::hover_anim() == 2 { m } else { 1.0 + 0.12 * th };
                 let s = if i18n::style::open_anim() { 1.0 - 0.2 * tp } else { 1.0 };
                 let t = ((icon_sc(8) as f32) * z * s) as i32;
-                let (g, cx) = (sc(1).max(1), (r.left + r.right) / 2);
+                let (g, cx) = (sc(1).max(1), (r.left + r.right) / 2 + dpos.round() as i32);
                 let tint = [mix(pal().accent, pal().text, 0.35), mix(pal().accent, pal().text, 0.15), mix(pal().accent, pal().text, 0.15), pal().accent];
                 for (k, (dx, dy0)) in [(-1, -1), (0, -1), (-1, 0), (0, 0)].into_iter().enumerate() {
                     let (px, py) = (cx + if dx < 0 { -t - g } else { g }, mid + dy + if dy0 < 0 { -t - g } else { g });
@@ -3198,10 +3526,11 @@ unsafe fn paint_bar_contents(dc: HDC, cr: RECT) {
             };
             let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic }; // a pin whose icon failed to load (#91)
             let key = b.pin.map(|p| -(p as isize) - 1).or_else(|| b.wins.first().map(|&w| w as isize)).unwrap_or(0);
-            let (mul, dy) = icon_anim(i as i32, cx_f, l.bw, th, tp, key);
-            let isz = ((icon_px() as f32 * mul) as i32).min(l.bw - sc(2)).min(h - sc(4)).max(sc(12));
+            let (mul, dy, dpos) = icon_anim(i as i32, cx_f, l.bw, th, tp, key);
+            let isz = (icon_px() as f32 * mul).min((h - sc(2)) as f32).min((l.bw + sc(6)) as f32).max(sc(12) as f32);
+            let cy_f = ((mid - sc(2) + dy) as f32).max(isz * 0.5 + sc(1) as f32);
             if !ic.is_null() {
-                DrawIconEx(dc, x + (l.bw - isz) / 2, (mid - isz / 2 - sc(2) + dy).max(sc(1)), ic, isz, isz, 0, null_mut(), DI_NORMAL);
+                icons.push(IconDraw { icon: ic, cx: cx_f + dpos, cy: cy_f, size: isz });
             }
             if !b.wins.is_empty() {
                 let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
@@ -3236,11 +3565,11 @@ unsafe fn paint_bar_contents(dc: HDC, cr: RECT) {
     if has_chevron() {
         let cc = cell(l.apps.0, sc(24));
         glow(dc, TAPP, hot == TAPP, cc, pal().bg, pal().hover, brad);
-        let (_, cdy) = mag_at((cc.left + cc.right) as f32 * 0.5, sc(24));
+        let (_, cdy, cdx) = mag_at((cc.left + cc.right) as f32 * 0.5, sc(24));
         SelectObject(dc, f_glyph);
         let open_tf = IsWindowVisible(TRAYFLY.get()) != 0;
         let turn = ease(hv(TF_KEY, open_tf)); // the chevron turns over as the flyout opens, and back
-        chevron(dc, (cc.left + cc.right) / 2, mid + cdy / 2, icon_sc(5), if at_top() { 180.0 } else { 0.0 } + 180.0 * turn, mix(pal().text, pal().accent, turn));
+        chevron(dc, (cc.left + cc.right) / 2 + cdx.round() as i32, mid + cdy / 2, icon_sc(5), if at_top() { 180.0 } else { 0.0 } + 180.0 * turn, mix(pal().text, pal().accent, turn));
     }
     SelectObject(dc, f_txt);
     let bar = bar_idx();
@@ -3252,9 +3581,10 @@ unsafe fn paint_bar_contents(dc: HDC, cr: RECT) {
             let hk = TAPP + 1 + k as i32;
             glow(dc, hk, hot == hk, cell(x, sc(24)), pal().bg, pal().hover, brad);
             if !ti.icon.is_null() {
-                let (m, tdy) = mag_at((x + sc(12)) as f32, sc(24));
-                let size = ((icon_sc(16) as f32 * m) as i32).min(sc(22));
-                DrawIconEx(dc, x + (sc(24) - size) / 2, (mid - size / 2 + tdy / 2).max(sc(1)), ti.icon, size, size, 0, null_mut(), DI_NORMAL);
+                let (m, tdy, tdx) = mag_at((x + sc(12)) as f32, sc(24));
+                let size = (icon_sc(16) as f32 * m).min((h - sc(6)).min(sc(28)) as f32);
+                let cy_f = ((mid + tdy / 2) as f32).max(size * 0.5 + sc(1) as f32);
+                icons.push(IconDraw { icon: ti.icon, cx: (x + sc(12)) as f32 + tdx, cy: cy_f, size });
             }
         }
     });
@@ -3271,13 +3601,13 @@ unsafe fn paint_bar_contents(dc: HDC, cr: RECT) {
     }
     let x = tb.left + sc(SYS_LANG);
     text(dc, &lang_name(), cell(tb.left, sc(SYS_LANG)), pal().text, DT_CENTER);
-    let (wm, wdy) = mag_at((x + sc(SYS_WIFI) / 2) as f32, sc(SYS_WIFI));
-    net_icon(dc, x + sc(SYS_WIFI) / 2, mid + wdy / 2, ((icon_sc(17) as f32 * wm) as i32).min(h - sc(4)), f_glyph);
+    let (wm, wdy, wdx) = mag_at((x + sc(SYS_WIFI) / 2) as f32, sc(SYS_WIFI));
+    net_icon(dc, x + sc(SYS_WIFI) / 2 + wdx.round() as i32, mid + wdy / 2, ((icon_sc(17) as f32 * wm) as i32).min(h - sc(4)), f_glyph);
     let (vol, muted) = VOL.get();
     let vg = if muted || vol == 0 { "\u{E74F}" } else if vol < 34 { "\u{E993}" } else if vol < 67 { "\u{E994}" } else { "\u{E995}" };
     let xv = x + sc(SYS_WIFI);
-    let (vm, vdy) = mag_at((xv + sc(SYS_VOL) / 2) as f32, sc(SYS_VOL));
-    draw_glyph_mag(dc, f_glyph, vg, cell(xv, sc(SYS_VOL)), if muted { BAD } else { pal().text }, vm, vdy / 2);
+    let (vm, vdy, vdx) = mag_at((xv + sc(SYS_VOL) / 2) as f32, sc(SYS_VOL));
+    draw_glyph_mag(dc, f_glyph, vg, cell(xv, sc(SYS_VOL)), if muted { BAD } else { pal().text }, vm, vdx.round() as i32, vdy / 2);
     let (pct, ac) = BAT.get();
     if pct >= 0 {
         let x = xv + sc(SYS_VOL);
@@ -3554,6 +3884,7 @@ unsafe fn unpin(i: usize) {
         let _ = std::fs::write(unpinned_file(), t);
     }
     let _ = std::fs::remove_file(String::from_utf16_lossy(&p.lnk[..n]));
+    evict_icon_cache(p.icon);
     DestroyIcon(p.icon);
 }
 
@@ -3620,7 +3951,7 @@ unsafe fn pin_exe(path: &str, args: &str) {
         if let Ok(t) = std::fs::read_to_string(unpinned_file()) {
             let _ = std::fs::write(unpinned_file(), t.lines().filter(|l| *l != line).map(|l| format!("{l}\n")).collect::<String>());
         }
-        let icon = lnk_icon(&lnk, exe);
+        let icon = lnk_icon_at(&lnk, exe, icon_src_px());
         PINS.with_borrow_mut(|p| p.push(Pin { lnk, target: exe.to_string(), args, aumid: String::new(), icon }));
     }
 }
@@ -4795,6 +5126,46 @@ mod tests {
         // Transition pixel along top edge must have premultiplied border alpha > 0
         let edge_a = (px[(0 * w + w / 2) as usize] >> 24) & 255;
         assert!(edge_a > 0 && edge_a <= 255);
+    }
+
+    #[test]
+    fn mag_eval_isolates_zero_spread_and_ripples_with_spread() {
+        let (m0, _, dx0) = super::mag_eval(100.0, 100.0, 1.0, 44, 150, 0, 1.0);
+        assert!((m0 - 1.5).abs() < 0.01 && dx0.abs() < 0.01);
+        let (mn0, _, dxn0) = super::mag_eval(148.0, 100.0, 1.0, 44, 150, 0, 1.0);
+        assert!((mn0 - 1.0).abs() < 0.01 && dxn0.abs() < 0.01);
+        let (mn50, _, dxn50) = super::mag_eval(148.0, 100.0, 1.0, 44, 150, 60, 1.0);
+        assert!(mn50 > 1.1 && dxn50 > 0.0);
+    }
+
+    #[test]
+    fn blit_rgba_smooth_downscales_and_blends_without_artifacts() {
+        let (sw, sh) = (16, 16);
+        let mut src = vec![0xFF00_0000u32; (sw * sh) as usize]; // opaque black
+        for y in 4..12 {
+            for x in 4..12 {
+                src[(y * sw + x) as usize] = 0xFF00_FF00; // opaque green center
+            }
+        }
+        let mut dst = vec![0xFF20_2020u32; 20 * 20];
+        super::blit_rgba_smooth(&mut dst, 20, 20, 10.0, 10.0, 8.0, &src, sw, sh);
+        let center = dst[10 * 20 + 10];
+        assert_eq!(center >> 24, 255);
+        assert!(((center >> 8) & 255) > 200);
+        assert_eq!(dst[0], 0xFF20_2020); // untouched background
+    }
+
+    #[test]
+    fn fs_transition_exits_immediately_on_other_app_focus() {
+        // Other visible non-iconic app / desktop / monitor 2 focused -> 0ms exit (false)
+        assert!(!super::should_hold_fs_transition(false, true, false, false, true, false, false));
+        // Null foreground window transiently -> hold (true)
+        assert!(super::should_hold_fs_transition(true, false, false, false, true, false, false));
+        // Same fullscreen game PID transiently switching -> hold (true)
+        assert!(super::should_hold_fs_transition(false, true, false, true, true, false, false));
+        // Original fullscreen window minimized or closed -> 0ms exit (false)
+        assert!(!super::should_hold_fs_transition(true, false, false, false, false, false, false));
+        assert!(!super::should_hold_fs_transition(true, false, false, false, true, true, false));
     }
 }
 

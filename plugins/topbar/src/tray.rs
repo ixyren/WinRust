@@ -61,6 +61,7 @@ pub(crate) unsafe fn prune_dead_tray() {
             if !t[i].hwnd.is_null() && IsWindow(t[i].hwnd) == 0 {
                 let dead = t.remove(i);
                 if !dead.icon.is_null() {
+                    crate::evict_icon_cache(dead.icon);
                     DestroyIcon(dead.icon);
                 }
             } else {
@@ -88,6 +89,7 @@ pub(crate) unsafe fn tray_msg(d: &[u8]) {
             (2, Some(i)) => {
                 let removed = t.remove(i);
                 if !removed.icon.is_null() {
+                    crate::evict_icon_cache(removed.icon);
                     DestroyIcon(removed.icon);
                 }
             }
@@ -120,6 +122,7 @@ pub(crate) unsafe fn tray_msg(d: &[u8]) {
                     let ic = CopyIcon(u(28) as i32 as isize as HICON);
                     if !ic.is_null() {
                         if !x.icon.is_null() {
+                            crate::evict_icon_cache(x.icon);
                             DestroyIcon(x.icon);
                         }
                         x.icon = ic;
